@@ -1,14 +1,18 @@
-import { Container, EntityList } from "@earendil-works/pi-tui";
-import { getAvailableThemes } from "../theme/theme.ts";
+import { Container, type SelectItem, SelectList, type SelectListLayoutOptions } from "@earendil-works/pi-tui";
+import { getAvailableThemes, getSelectListTheme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
-import { getEntityListTheme } from "./entity-list-theme.ts";
+
+const THEME_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
+	minPrimaryColumnWidth: 12,
+	maxPrimaryColumnWidth: 32,
+};
 
 /**
  * Component that renders a theme selector
  */
 export class ThemeSelectorComponent extends Container {
-	private readonly selectList: EntityList;
-	private readonly onPreview: (themeName: string) => void;
+	private selectList: SelectList;
+	private onPreview: (themeName: string) => void;
 
 	constructor(
 		currentTheme: string,
@@ -21,8 +25,8 @@ export class ThemeSelectorComponent extends Container {
 
 		// Get available themes and create select items
 		const themes = getAvailableThemes();
-		const themeItems = themes.map((name) => ({
-			id: name,
+		const themeItems: SelectItem[] = themes.map((name) => ({
+			value: name,
 			label: name,
 			description: name === currentTheme ? "(current)" : undefined,
 		}));
@@ -31,14 +35,16 @@ export class ThemeSelectorComponent extends Container {
 		this.addChild(new DynamicBorder());
 
 		// Create selector
-		this.selectList = new EntityList(themeItems, {
-			theme: getEntityListTheme(),
-			maxVisible: 10,
-			initialSelectedId: currentTheme,
-		});
+		this.selectList = new SelectList(themeItems, 10, getSelectListTheme(), THEME_SELECT_LIST_LAYOUT);
 
-		this.selectList.onActivate = (item) => {
-			onSelect(item.id);
+		// Preselect current theme
+		const currentIndex = themes.indexOf(currentTheme);
+		if (currentIndex !== -1) {
+			this.selectList.setSelectedIndex(currentIndex);
+		}
+
+		this.selectList.onSelect = (item) => {
+			onSelect(item.value);
 		};
 
 		this.selectList.onCancel = () => {
@@ -46,7 +52,7 @@ export class ThemeSelectorComponent extends Container {
 		};
 
 		this.selectList.onSelectionChange = (item) => {
-			this.onPreview(item.id);
+			this.onPreview(item.value);
 		};
 
 		this.addChild(this.selectList);
@@ -55,7 +61,7 @@ export class ThemeSelectorComponent extends Container {
 		this.addChild(new DynamicBorder());
 	}
 
-	getSelectList(): EntityList {
+	getSelectList(): SelectList {
 		return this.selectList;
 	}
 }

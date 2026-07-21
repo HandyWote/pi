@@ -3,11 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { AuthPrompt, OAuthCredential, Provider } from "./index.ts";
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function builtinProviders(): any[] {
-	return [];
-}
+import { builtinProviders } from "./providers/all.ts";
 
 const AUTH_FILE = "auth.json";
 const PROVIDERS = builtinProviders().filter(

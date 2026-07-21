@@ -83,6 +83,7 @@ function createSymlinkedSessionPaths(): {
 	};
 }
 
+const CTRL_D = "\x04";
 const CTRL_BACKSPACE = "\x1b[127;5u";
 
 describe("session selector path/delete interactions", () => {
@@ -122,14 +123,13 @@ describe("session selector path/delete interactions", () => {
 		const confirmationChanges: Array<string | null> = [];
 		list.onDeleteConfirmationChange = (path) => confirmationChanges.push(path);
 
-		list.handleInput("/");
 		list.handleInput("a");
 		list.handleInput(CTRL_BACKSPACE);
 
 		expect(confirmationChanges).toEqual([]);
 	});
 
-	it("treats x as query text while search mode is active", async () => {
+	it("enters confirmation mode on Ctrl+D even with a non-empty search query", async () => {
 		const sessions = [makeSession({ id: "a" }), makeSession({ id: "b" })];
 
 		const selector = new SessionSelectorComponent(
@@ -147,11 +147,10 @@ describe("session selector path/delete interactions", () => {
 		const confirmationChanges: Array<string | null> = [];
 		list.onDeleteConfirmationChange = (path) => confirmationChanges.push(path);
 
-		list.handleInput("/");
 		list.handleInput("a");
-		list.handleInput("x");
+		list.handleInput(CTRL_D);
 
-		expect(confirmationChanges).toEqual([]);
+		expect(confirmationChanges).toEqual([sessions[0]!.path]);
 	});
 
 	it("enters confirmation mode on Ctrl+Backspace when search query is empty", async () => {
@@ -180,7 +179,7 @@ describe("session selector path/delete interactions", () => {
 		list.handleInput(CTRL_BACKSPACE);
 		expect(confirmationChanges).toEqual([sessions[0]!.path]);
 
-		list.handleInput("x");
+		list.handleInput("\r");
 		expect(confirmationChanges).toEqual([sessions[0]!.path, null]);
 		expect(deletedPath).toBe(sessions[0]!.path);
 	});
@@ -347,7 +346,7 @@ describe("session selector path/delete interactions", () => {
 			errorMessage = message;
 		};
 
-		list.handleInput("x");
+		list.handleInput(CTRL_D);
 
 		expect(confirmationChanges).toEqual([]);
 		expect(errorMessage).toBe("Cannot delete the currently active session");

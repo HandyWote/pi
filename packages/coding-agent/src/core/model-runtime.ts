@@ -143,15 +143,7 @@ export class ModelRuntime implements Models {
 		const providers = builtinProviderCatalog
 			.builtinProviders()
 			.map((provider) =>
-				provider.id === "radius"
-					? provider
-					: withRemoteCatalog(
-							provider,
-							options.catalogBaseUrl,
-							builtinProviderCatalog.getBuiltinModelDataUrl(
-								provider.id as builtinProviderCatalog.BuiltinProvider,
-							),
-						),
+				provider.id === "radius" ? provider : withRemoteCatalog(provider, options.catalogBaseUrl),
 			);
 		const runtime = new ModelRuntime(
 			credentials,

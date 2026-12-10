@@ -6,28 +6,16 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { registerAgentsCommand } from "./command.ts";
-import { AgentManager, type AgentManagerOptions, readWorkerModels } from "./manager.ts";
-import { createNotificationDispatcher } from "./notification-dispatcher.ts";
-import { registerAgentPanel, registerNotificationCard } from "./render.ts";
+import { AgentManager, type AgentManagerOptions, readWorkerModels, SUBAGENT_ROOT_DIR_ENV } from "./manager.ts";
+import { NOTE_CUSTOM_TYPE, type Note, NotesWatcher, notesFilePath } from "./notes.ts";
+import { registerAgentPanel } from "./render.ts";
 import { SUPERVISOR_FD_ENV, startSupervisorWatchdog } from "./supervisor-watchdog.ts";
 import { injectCoordinatorGuidance, registerSwarmCommand } from "./swarm.ts";
 import { registerAgentTools } from "./tools.ts";
-import {
-	AGENT_PROTOCOL_CHANNEL,
-	type AgentLifecycleEvent,
-	type AgentRecord,
-	type AgentTerminalEventDetails,
-} from "./types.ts";
+import { AGENT_PROTOCOL_CHANNEL, type AgentLifecycleEvent, type AgentRecord, readAgentContext } from "./types.ts";
 
 const AGENT_STATUS_REQUEST_CHANNEL = "pi:agent:status-request";
-const TERMINAL_SUMMARY_LIMIT = 1200;
-const TASK_SUMMARY_LIMIT = 160;
 const NOTIFICATION_DEBOUNCE_MS = 3000;
-
-interface TerminalNotification {
-	record: AgentRecord;
-	event: AgentLifecycleEvent;
-}
 
 function isStatusRequest(data: unknown): data is { version: 2; parentSessionId: string } {
 	return (
@@ -40,73 +28,24 @@ function isStatusRequest(data: unknown): data is { version: 2; parentSessionId: 
 	);
 }
 
-function terminalNotificationContent(records: AgentRecord[]): string {
-	const [record] = records;
-	if (record === undefined || records.length === 1) return singleTerminalNotificationContent(record);
-	const sections = records.map((entry, index) => {
-		const hint = actionHint(entry);
-		return `${index + 1}. Subagent ${entry.agentId} (${entry.definition.name}) ${entry.status}. Task: ${taskSummary(entry.task)}. ${hint}.`;
-	});
-	return [`${records.length} subagents reached terminal state. Before acting, call agent_list.`, ...sections].join(
-		"\n",
-	);
-}
-
-function singleTerminalNotificationContent(record: AgentRecord | undefined): string {
-	if (record === undefined) return "No subagent lifecycle events recorded.";
-	return [
-		`Agent "${record.definition.description}" ${record.status}.`,
-		`Task: ${taskSummary(record.task)}`,
-		`${actionHint(record)}. Before acting, call agent_list.`,
-	].join("\n");
-}
-
-function actionHint(record: AgentRecord): string {
-	return record.status === "completed" ? "Result available via agent_list" : "Stop: do not resume";
-}
-
-function taskSummary(task: string): string {
-	return truncate(task.split("\n")[0]!, TASK_SUMMARY_LIMIT);
-}
-
-function terminalEventDetails(record: AgentRecord): AgentTerminalEventDetails {
-	const output = record.lastOutput || record.error;
-	return {
-		agentId: record.agentId,
-		runId: record.runId,
-		definition: record.definition.name,
-		status: record.status as AgentTerminalEventDetails["status"],
-		task: record.task,
-		result: output ? truncate(output, TERMINAL_SUMMARY_LIMIT) : undefined,
-		usage: {
-			input: record.usage.input,
-			output: record.usage.output,
-			cost: record.usage.cost,
-			toolCount: record.toolCount,
-		},
-		worktreePath: record.worktreePath,
-	};
-}
-
-function truncate(value: string, limit: number): string {
-	return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 3))}...`;
-}
-
 export interface PiSubagentExtensionOptions {
 	createManager?: (options: AgentManagerOptions) => AgentManager;
-	/** Window in milliseconds during which terminal notifications are batched into one event message. */
+	/** Window in milliseconds during which parent-side notes are merged into one injected message. */
 	notificationDebounceMs?: number;
 }
 
 export function createPiSubagent(options: PiSubagentExtensionOptions = {}): ExtensionFactory {
 	return (pi: ExtensionAPI): void => {
-		const notificationDispatcher = createNotificationDispatcher(pi);
 		let manager: AgentManager | undefined;
 		let currentContext: ExtensionContext | undefined;
-		let notificationBatch: TerminalNotification[] = [];
-		let notificationTimer: ReturnType<typeof setTimeout> | undefined;
 		let coordinatorGuidanceInjected = false;
 		let stopSupervisorWatchdog: (() => void) | undefined;
+		/** Parent-side notes: watches this session's own notes file and injects addressed notes. */
+		let parentNotesWatcher: NotesWatcher | undefined;
+		/** Child-side notes: watches the parent session's notes file for messages addressed to this agent. */
+		let childNotesWatcher: NotesWatcher | undefined;
+		const parentNoteBatch: string[] = [];
+		let parentNoteTimer: ReturnType<typeof setTimeout> | undefined;
 		const notificationDebounceMs = Math.max(0, options.notificationDebounceMs ?? NOTIFICATION_DEBOUNCE_MS);
 
 		// The coordinator rules belong to the session: a session that starts with
@@ -129,39 +68,97 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			registerAgentPanel(currentContext, manager);
 		};
 
-		const flushTerminalNotifications = () => {
-			if (notificationTimer !== undefined) {
-				clearTimeout(notificationTimer);
-				notificationTimer = undefined;
-			}
-			const batch = notificationBatch;
-			notificationBatch = [];
-			if (batch.length === 0 || !currentContext) return;
-			try {
-				notificationDispatcher.dispatch({
-					customType: "pi-subagent-notification",
-					content: terminalNotificationContent(batch.map((entry) => entry.record)),
-					display: true,
-					details:
-						batch.length === 1
-							? terminalEventDetails(batch[0]!.record)
-							: batch.map((entry) => terminalEventDetails(entry.record)),
-				});
-			} catch {
-				// Notifications are advisory; batching failures must not break agent completion.
-			}
-		};
-
-		const notifyTerminal = (record: AgentRecord, event: AgentLifecycleEvent) => {
-			const context = currentContext;
-			if (!context) return;
-			context.ui.notify(
+		const notifyTerminal = (record: AgentRecord) => {
+			currentContext?.ui.notify(
 				`${record.definition.name} ${record.status}: ${record.task}`,
 				record.status === "completed" ? "info" : "warning",
 			);
-			notificationBatch.push({ record, event });
-			if (notificationTimer !== undefined) clearTimeout(notificationTimer);
-			notificationTimer = setTimeout(flushTerminalNotifications, notificationDebounceMs);
+		};
+
+		/**
+		 * Inject one note as a custom message. Notes are pointers, never results:
+		 * the model decides whether to read the files they name.
+		 */
+		const injectNotes = (text: string) => {
+			try {
+				pi.sendMessage(
+					{ customType: NOTE_CUSTOM_TYPE, content: text, display: true },
+					{ triggerTurn: true, deliverAs: "steer" },
+				);
+			} catch {
+				// Delivery is advisory; the note stays on disk and can be read directly.
+			}
+		};
+
+		const flushParentNotes = () => {
+			if (parentNoteTimer !== undefined) {
+				clearTimeout(parentNoteTimer);
+				parentNoteTimer = undefined;
+			}
+			if (parentNoteBatch.length === 0) return;
+			const text = parentNoteBatch.join("\n");
+			parentNoteBatch.length = 0;
+			injectNotes(text);
+		};
+
+		const stopNotesWatchers = () => {
+			parentNotesWatcher?.stop();
+			parentNotesWatcher = undefined;
+			childNotesWatcher?.stop();
+			childNotesWatcher = undefined;
+			if (parentNoteTimer !== undefined) {
+				clearTimeout(parentNoteTimer);
+				parentNoteTimer = undefined;
+			}
+			parentNoteBatch.length = 0;
+		};
+
+		const startParentNotes = (rootDir: string, parentSessionId: string) => {
+			parentNotesWatcher?.stop();
+			parentNotesWatcher = new NotesWatcher({
+				filePath: notesFilePath(rootDir, parentSessionId),
+				// Notes already on disk belong to earlier turns of this session; only
+				// notes appended from now on are injected, so an extension reload does
+				// not replay old messages.
+				startAtEnd: true,
+				consume: (note: Note) => {
+					if (note.from === parentSessionId) return false;
+					if (note.to !== parentSessionId && note.to !== "all") return false;
+					parentNoteBatch.push(note.text);
+					if (parentNoteTimer !== undefined) clearTimeout(parentNoteTimer);
+					parentNoteTimer = setTimeout(flushParentNotes, notificationDebounceMs);
+					return true;
+				},
+				onLost: (error) => {
+					console.error(`[pi-subagent] notes delivery stopped: ${error.message}`);
+				},
+			});
+			parentNotesWatcher.start();
+		};
+
+		/**
+		 * Child sessions watch the parent session's notes file and drain it from
+		 * the start: notes written while this agent was not running yet are
+		 * delivered on launch (offline mailbox). Injection is immediate here -
+		 * child sessions are short-lived, so debouncing only adds latency.
+		 */
+		const startChildNotes = () => {
+			const rootDir = process.env[SUBAGENT_ROOT_DIR_ENV]?.trim();
+			const context = readAgentContext();
+			if (!rootDir || !context) return;
+			childNotesWatcher = new NotesWatcher({
+				filePath: notesFilePath(rootDir, context.parentSessionId),
+				consume: (note: Note) => {
+					if (note.from === context.agentId) return false;
+					if (note.to !== context.agentId && note.to !== "all") return false;
+					injectNotes(note.text);
+					return true;
+				},
+				onLost: (error) => {
+					console.error(`[pi-subagent] notes delivery stopped: ${error.message}`);
+				},
+			});
+			childNotesWatcher.start();
 		};
 
 		// Parent-death watchdog wiring. Only child pi processes have
@@ -212,17 +209,18 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			const managerOptions: AgentManagerOptions = {
 				rootDir: path.join(getAgentDir(), "subagents"),
 				parentSessionId: ctx.sessionManager.getSessionId(),
+				parentSessionFile: ctx.sessionManager.getSessionFile(),
 				defaultCwd: ctx.cwd,
 				concurrency: Number.isFinite(concurrency) ? concurrency : 4,
 				// Spawn-time worker pool validation: a pool reference may only
 				// launch a child while it still resolves in the global registry.
 				availableModels: () =>
 					new Set(currentContext?.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`)),
-				onLifecycle: (event) => {
+				onLifecycle: (event: AgentLifecycleEvent) => {
 					pi.events.emit(AGENT_PROTOCOL_CHANNEL, event);
 					updateStatus();
 				},
-				onTerminal: notifyTerminal,
+				onTerminal: (record) => notifyTerminal(record),
 			};
 			const next = options.createManager?.(managerOptions) ?? new AgentManager(managerOptions);
 			try {
@@ -236,16 +234,22 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 				manager = undefined;
 				ctx.ui.notify(`Cannot restore subagents: ${error instanceof Error ? error.message : error}`, "error");
 			}
+			// Notes delivery is independent of manager restoration: a session whose
+			// manager failed can still receive and read notes.
+			const parentSessionId = manager?.registry.parentSessionId ?? ctx.sessionManager.getSessionId();
+			const rootDir = manager?.rootDir ?? managerOptions.rootDir;
+			startParentNotes(rootDir, parentSessionId);
+			startChildNotes();
 		});
 
 		pi.on("session_shutdown", async (event) => {
 			stopSupervisorWatchdog?.();
 			stopSupervisorWatchdog = undefined;
+			stopNotesWatchers();
 			// A reload replaces the runtime within the same parent session; keep the
 			// durable state so the replacement manager restores the records.
 			if (event.reason === "reload") await manager?.shutdown();
 			else await manager?.destroy();
-			flushTerminalNotifications();
 			manager = undefined;
 			currentContext = undefined;
 		});
@@ -263,7 +267,6 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		registerAgentTools(pi, () => manager);
 		registerAgentsCommand(pi, () => manager);
 		registerSwarmCommand(pi, () => manager, ensureCoordinatorGuidance);
-		registerNotificationCard(pi);
 	};
 }
 
@@ -275,9 +278,6 @@ export type {
 	AgentMode,
 	AgentRecord,
 	AgentStatus,
-	AgentTerminalEventDetails,
 	AgentTerminalStatus,
 } from "./types.ts";
 export { AGENT_PROTOCOL_CHANNEL, AGENT_PROTOCOL_VERSION } from "./types.ts";
-// Exported for notification format tests.
-export { actionHint, terminalNotificationContent };

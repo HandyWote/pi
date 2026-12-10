@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager, getWorkerModelsPath, writeWorkerModels } from "../src/manager.ts";
+import { notesFilePath, readNotes } from "../src/notes.ts";
 import { AgentRegistry } from "../src/registry.ts";
 import { type AgentDefinition, type AgentLifecycleEvent, type AgentRecord, emptyUsage } from "../src/types.ts";
 import { WorktreeService } from "../src/worktree.ts";
@@ -41,6 +42,12 @@ function createManager(
 		killGraceMs: 40,
 		...overrides,
 	});
+}
+
+/** Content of the child session file the record points at. */
+function sessionText(record: AgentRecord): string {
+	if (!record.childSessionPath) throw new Error(`Agent ${record.agentId} has no child session file`);
+	return fs.readFileSync(record.childSessionPath, "utf8");
 }
 
 async function waitForStatus(manager: AgentManager, agentId: string, status: AgentRecord["status"]): Promise<void> {
@@ -88,15 +95,52 @@ describe("AgentManager", () => {
 		const completed = await started.completion;
 
 		expect(started.record.status).toBe("queued");
+		expect(started.record.parentSessionFile).toBeUndefined();
 		expect(completed.status).toBe("completed");
 		expect(completed.agentId).toBe(started.record.agentId);
 		expect(completed.toolCount).toBe(1);
 		expect(completed.usage.turns).toBe(2);
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("external/correlation");
+		expect(sessionText(completed)).toContain("external/correlation");
 		expect(events.map((event) => event.status)).toEqual(["queued", "running", "completed"]);
 		expect(new Set(events.map((event) => event.eventId)).size).toBe(3);
 		expect(new Set(events.map((event) => event.runId))).toEqual(new Set([started.record.runId]));
 		expect(events.every((event) => event.metadata["external/correlation"] === "value")).toBe(true);
+	});
+
+	it("records the parent session file on the record at start", async () => {
+		const root = temporaryDirectory();
+		const parentSessionFile = path.join(root, "parent-session.jsonl");
+		const manager = createManager(root, { parentSessionFile });
+		await manager.initialize();
+
+		const started = await manager.start(definition, { task: "inspect", mode: "foreground" });
+		const completed = await started.completion;
+
+		expect(started.record.parentSessionFile).toBe(parentSessionFile);
+		expect(completed.parentSessionFile).toBe(parentSessionFile);
+	});
+
+	it("passes the state root to child processes through the environment", async () => {
+		const root = temporaryDirectory();
+		const stateRoot = path.join(root, "state");
+		const probePath = path.join(root, "env-probe.mjs");
+		fs.writeFileSync(
+			probePath,
+			[
+				'const root = process.env.PI_SUBAGENT_ROOT_DIR ?? "missing";',
+				'const message = { role: "assistant", content: [{ type: "text", text: "root:" + root }], usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: Date.now() };',
+				'process.stdout.write(JSON.stringify({ type: "message_end", message }) + "\\n");',
+				'process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+			].join("\n"),
+		);
+		const manager = createManager(root, { invocation: { command: process.execPath, prefixArgs: [probePath] } });
+		await manager.initialize();
+
+		const started = await manager.start(definition, { task: "env probe", mode: "foreground" });
+		const completed = await started.completion;
+
+		expect(completed.status).toBe("completed");
+		expect(completed.lastOutput).toBe(`root:${stateRoot}`);
 	});
 
 	it("publishes live activity updates before terminal completion", async () => {
@@ -146,7 +190,7 @@ describe("AgentManager", () => {
 		expect(completed.cwd).toBe(nested);
 		// The child process reports its real cwd (macOS resolves the /var symlink
 		// in the temporary directory), so normalize the expectation the same way.
-		expect(manager.registry.readTranscript(completed.agentId)).toContain(`cwd:${fs.realpathSync(nested)}`);
+		expect(sessionText(completed)).toContain(`cwd:${fs.realpathSync(nested)}`);
 	});
 
 	it("uses an environment launcher override for local source execution", async () => {
@@ -187,7 +231,7 @@ describe("AgentManager", () => {
 		expect(stopped.lastOutput).toContain("started");
 	});
 
-	it("limits parallel work, provides blocking output, and notifies background completion once", async () => {
+	it("limits parallel work and notifies background completion once", async () => {
 		const root = temporaryDirectory();
 		let running = 0;
 		let maximumRunning = 0;
@@ -209,15 +253,36 @@ describe("AgentManager", () => {
 				manager.start(definition, { task: `delay:${60 + index}`, mode: "background" }),
 			),
 		);
-		const early = await manager.output(starts[0].record.agentId, false, 0);
-		expect(early.ready).toBe(false);
-		const waited = await manager.output(starts[0].record.agentId, true, 1000);
-		expect(waited.ready).toBe(true);
+		expect(["queued", "running"]).toContain(manager.get(starts[0].record.agentId)?.status);
 		await Promise.all(starts.map((start) => start.completion));
 
 		expect(maximumRunning).toBe(2);
 		expect(notifications).toHaveLength(5);
 		expect(new Set(notifications).size).toBe(5);
+	});
+
+	it("leaves one pointer note per background agent and none for foreground agents", async () => {
+		const root = temporaryDirectory();
+		const stateRoot = path.join(root, "state");
+		const manager = createManager(root);
+		await manager.initialize();
+
+		const background = await manager.start(definition, { task: "inspect", mode: "background" });
+		const backgroundRecord = await background.completion;
+		const foreground = await manager.start(definition, { task: "inspect", mode: "foreground" });
+		const foregroundRecord = await foreground.completion;
+
+		const notes = readNotes(notesFilePath(stateRoot, "parent-1"));
+		const completionNotes = notes.filter((note) => note.from === backgroundRecord.agentId);
+		expect(completionNotes).toHaveLength(1);
+		expect(completionNotes[0]).toMatchObject({ to: "parent-1", from: backgroundRecord.agentId });
+		expect(completionNotes[0]?.text).toContain(backgroundRecord.agentId);
+		expect(completionNotes[0]?.text).toContain("completed");
+		expect(completionNotes[0]?.text).toContain(backgroundRecord.childSessionDir);
+		expect(completionNotes[0]?.text).toContain(backgroundRecord.childSessionPath ?? "");
+		// Completion notes are pointers: no result text, no instruction.
+		expect(completionNotes[0]?.text).not.toContain(backgroundRecord.lastOutput);
+		expect(notes.some((note) => note.from === foregroundRecord.agentId)).toBe(false);
 	});
 
 	it("stops stubborn agents with forced termination and keeps partial output", async () => {
@@ -258,7 +323,7 @@ describe("AgentManager", () => {
 		expect(completed.status).toBe("completed");
 		expect(completed.usage.turns).toBe(3);
 		expect(completed.lastOutput).toContain("finished Task: resumed");
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("prior-context:true");
+		expect(sessionText(completed)).toContain("prior-context:true");
 		expect(fs.readFileSync(completed.childSessionPath!, "utf8")).toContain("Task: resumed");
 		expect(events.filter((event) => event.status === "running")).toHaveLength(2);
 		expect(new Set(events.map((event) => event.runId))).toEqual(new Set([firstRunId, completed.runId]));
@@ -306,7 +371,6 @@ describe("AgentManager", () => {
 
 		expect(completed.status).toBe("completed");
 		expect(completed.error).toBeUndefined();
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("Created new session");
 	});
 
 	it("completes a settled agent whose process does not exit", async () => {
@@ -323,7 +387,7 @@ describe("AgentManager", () => {
 
 		expect(completed.status).toBe("completed");
 		expect(completed.lastOutput).toContain("finished");
-		expect(manager.registry.readTranscript(completed.agentId)).toContain('"type":"agent_settled"');
+		expect(sessionText(completed)).toContain("finished Task: settle-hang ignore-term");
 		expect(notifications).toHaveLength(1);
 		expect(manager.getActiveCount()).toBe(0);
 	});
@@ -367,8 +431,6 @@ describe("AgentManager", () => {
 		expect(manager.list()).toEqual([]);
 		expect(manager.getActiveCount()).toBe(0);
 		expect(fs.existsSync(orphan.childSessionDir)).toBe(false);
-		// Recovery buffers nothing for the orphan: transcripts live in memory only.
-		expect(manager.registry.readTranscript("agent-orphan")).toBe("");
 		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(false);
 	});
 
@@ -484,14 +546,12 @@ describe("AgentManager", () => {
 		const manager = createManager(root);
 		await manager.initialize();
 		const started = await manager.start(definition, { task: "inspect", mode: "foreground" });
-		await started.completion;
-		// The transcript lives only in the process buffer while the session runs.
-		expect(manager.registry.readTranscript(started.record.agentId)).toContain("finished Task: inspect");
+		const completed = await started.completion;
+		expect(sessionText(completed)).toContain("finished Task: inspect");
 		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(true);
 
 		await manager.destroy();
 
-		expect(manager.registry.readTranscript(started.record.agentId)).toBe("");
 		expect(fs.existsSync(started.record.childSessionDir)).toBe(false);
 		expect(fs.existsSync(path.join(stateRoot, "prompts", `${started.record.agentId}.md`))).toBe(false);
 		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(false);

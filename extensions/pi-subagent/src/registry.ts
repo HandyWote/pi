@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TranscriptBuffer } from "./transcript-buffer.ts";
 import type { AgentActivity, AgentDefinition, AgentRecord, AgentStatus, AgentUsage } from "./types.ts";
 
 interface RegistryFile {
@@ -143,7 +142,6 @@ export class AgentRegistry {
 	readonly parentSessionId: string;
 	readonly rootDir: string;
 	readonly registryPath: string;
-	readonly transcripts = new TranscriptBuffer();
 	/** Parent process identity read from the last `load()`; `undefined` for legacy registries. */
 	private parentProcessIdentity: ParentProcessIdentity | undefined;
 
@@ -228,16 +226,6 @@ export class AgentRegistry {
 		});
 	}
 
-	/** Append one complete event line to an agent's bounded in-memory transcript. */
-	appendTranscript(agentId: string, event: unknown): void {
-		this.transcripts.append(agentId, JSON.stringify(event));
-	}
-
-	/** Tail window of complete transcript lines (old trailing-window semantics). */
-	readTranscript(agentId: string, maxBytes = 200 * 1024): string {
-		return this.transcripts.read(agentId, maxBytes);
-	}
-
 	private validateRecord(value: unknown): AgentRecord {
 		if (!isObject(value) || value.version !== 2) throw new Error("Invalid agent record version");
 		if (!isIdentifier(value.agentId)) throw new Error("Invalid agent ID");
@@ -270,6 +258,12 @@ export class AgentRegistry {
 			(typeof value.childSessionPath !== "string" || !isContained(expectedSessionDir, value.childSessionPath))
 		) {
 			throw new Error(`Invalid child session file for agent ${value.agentId}`);
+		}
+		if (
+			value.parentSessionFile !== undefined &&
+			(typeof value.parentSessionFile !== "string" || !path.isAbsolute(value.parentSessionFile))
+		) {
+			throw new Error(`Invalid parent session file for agent ${value.agentId}`);
 		}
 		if (
 			value.worktreePath !== undefined &&

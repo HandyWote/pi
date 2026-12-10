@@ -1,43 +1,16 @@
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	MessageRenderer,
-	Theme,
-	ToolRenderResultOptions,
-} from "@earendil-works/pi-coding-agent";
-import { Box, type Component, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import type { ExtensionContext, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
+import { type Component, truncateToWidth } from "@earendil-works/pi-tui";
 import type { AgentManager } from "./manager.ts";
-import type { AgentRecord, AgentSource, AgentStatus, AgentTerminalStatus } from "./types.ts";
+import type { AgentRecord, AgentStatus } from "./types.ts";
 
 export const AGENT_PANEL_WIDGET_KEY = "pi-subagent-agents";
-export const NOTIFICATION_CUSTOM_TYPE = "pi-subagent-notification";
 
 const PANEL_TASK_LIMIT = 40;
-const CARD_TASK_LIMIT = 200;
 const AGENT_PANEL_MAX_ROWS = 8;
 
-/** Terminal notification payload normalized from `details` or, failing that, message text. */
-interface NotificationEntry {
-	agentId: string;
-	definition?: string;
-	status: AgentTerminalStatus;
-	task?: string;
-	result?: string;
-	usage?: { input: number; output: number; toolCount: number };
-}
-
-export interface AgentDefinitionSummary {
-	name: string;
-	source: AgentSource;
-	description: string;
-}
-
 export interface AgentToolDetails {
-	operation: "start" | "list" | "output" | "stop" | "resume";
+	operation: "start" | "stop" | "resume" | "note";
 	records: AgentRecord[];
-	definitions?: AgentDefinitionSummary[];
-	transcript?: string;
-	ready?: boolean;
 	error?: string;
 }
 
@@ -144,172 +117,6 @@ function renderRecord(record: AgentRecord, expanded: boolean, theme: Theme): str
 		text += `\n${theme.fg("dim", record.activities.at(-1)?.text ?? "")}`;
 	}
 	return text;
-}
-
-// ============================================================================
-// Notification card (registerMessageRenderer)
-// ============================================================================
-
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isTerminalStatus(value: unknown): value is AgentTerminalStatus {
-	return value === "completed" || value === "failed" || value === "stopped" || value === "interrupted";
-}
-
-function extractMessageText(message: { content: unknown }): string {
-	const content = message.content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter(
-			(part): part is { type: "text"; text: string } =>
-				isObject(part) && part.type === "text" && typeof part.text === "string",
-		)
-		.map((part) => part.text)
-		.join("\n");
-}
-
-function normalizeDetailsEntry(value: unknown): NotificationEntry | undefined {
-	if (!isObject(value)) return undefined;
-	const { agentId, status } = value;
-	if (typeof agentId !== "string" || !isTerminalStatus(status)) return undefined;
-	const definition = typeof value.definition === "string" ? value.definition : undefined;
-	const task = typeof value.task === "string" ? value.task : undefined;
-	const result = typeof value.result === "string" ? value.result : undefined;
-	let usage: NotificationEntry["usage"];
-	if (isObject(value.usage)) {
-		const input = typeof value.usage.input === "number" ? value.usage.input : 0;
-		const output = typeof value.usage.output === "number" ? value.usage.output : 0;
-		const toolCount = typeof value.usage.toolCount === "number" ? value.usage.toolCount : 0;
-		usage = { input, output, toolCount };
-	}
-	return { agentId, definition, status, task, result, usage };
-}
-
-const BATCH_ENTRY_PATTERN =
-	/^\d+\. Subagent (\S+) \(([^)]*)\) (completed|failed|stopped|interrupted)\. Task: (.+?)\. (?:Continue|Stop):/;
-const LEGACY_BATCH_ENTRY_PATTERN = /^\d+\. Subagent (\S+) \(([^)]*)\) (completed|failed|stopped|interrupted)\.$/;
-const SINGLE_STATUS_PATTERN =
-	/^(?:Agent "([^"]*)"|Subagent (\S+) \(([^)]*)\)) (completed|failed|stopped|interrupted)\.$/;
-
-function parseLegacyUsage(line: string | undefined): NotificationEntry["usage"] {
-	if (!line) return undefined;
-	const match = /(\d+) tools?, ([\d,]+) tokens?/.exec(line);
-	if (!match) return undefined;
-	return { input: Number(match[2]!.replace(/,/g, "")), output: 0, toolCount: Number(match[1]!) };
-}
-
-/** Parse the human-readable `content` of a notification (used when `details` are missing or sparse). */
-function parseNotificationContent(content: string): NotificationEntry[] {
-	const lines = content.split("\n");
-	const entries: NotificationEntry[] = [];
-	for (let index = 0; index < lines.length; index++) {
-		const line = lines[index]!;
-		const match = BATCH_ENTRY_PATTERN.exec(line);
-		if (match) {
-			entries.push({
-				agentId: match[1]!,
-				definition: match[2]!,
-				status: match[3] as AgentTerminalStatus,
-				task: match[4]!.trim(),
-			});
-			continue;
-		}
-		const legacy = LEGACY_BATCH_ENTRY_PATTERN.exec(line);
-		if (legacy) {
-			const taskLine = lines[index + 1]?.trim();
-			entries.push({
-				agentId: legacy[1]!,
-				definition: legacy[2]!,
-				status: legacy[3] as AgentTerminalStatus,
-				task: taskLine?.startsWith("Task: ") ? taskLine.slice("Task: ".length) : undefined,
-			});
-		}
-	}
-	if (entries.length > 0) return entries;
-	const statusLine = lines.map((line) => line.trim()).find((line) => SINGLE_STATUS_PATTERN.test(line));
-	if (!statusLine) return [];
-	const single = SINGLE_STATUS_PATTERN.exec(statusLine)!;
-	const resumeLine = lines.find((line) => line.includes("agent_resume "));
-	return [
-		{
-			agentId: single[2] ?? resumeLine?.match(/agent_resume (\S+)/)?.[1] ?? "",
-			definition: single[1] ?? single[3] ?? "",
-			status: single[4] as AgentTerminalStatus,
-			task: lines
-				.find((line) => line.trim().startsWith("Task: "))
-				?.trim()
-				.slice("Task: ".length),
-			result: lines
-				.find((line) => line.trim().startsWith("Recorded result: "))
-				?.trim()
-				.slice("Recorded result: ".length),
-			usage: parseLegacyUsage(lines.find((line) => line.trim().startsWith("Usage: "))),
-		},
-	];
-}
-
-/**
- * Prefer the structured `details` payload; fall back to parsing the message
- * text so older notifications (sparse details or none) still render a card.
- */
-function normalizeNotificationEntries(message: { details?: unknown; content: unknown }): NotificationEntry[] {
-	const details = message.details;
-	let entries: NotificationEntry[] = [];
-	if (Array.isArray(details)) {
-		entries = details.map(normalizeDetailsEntry).filter((entry): entry is NotificationEntry => entry !== undefined);
-	} else {
-		const entry = normalizeDetailsEntry(details);
-		if (entry) entries = [entry];
-	}
-	if (entries.length > 0 && entries.every((entry) => entry.task)) return entries;
-	const parsed = parseNotificationContent(extractMessageText(message));
-	if (parsed.length > 0) return parsed;
-	return entries;
-}
-
-function notificationCardLines(entry: NotificationEntry, theme: Theme, expanded: boolean): string {
-	const agent = entry.definition || entry.agentId;
-	const heading = `${theme.fg(statusGlyphColor(entry.status), `${statusGlyph(entry.status)} ${entry.status}`)} ${theme.fg("accent", agent)}${entry.agentId && entry.agentId !== agent ? theme.fg("dim", ` ${entry.agentId}`) : ""}`;
-	const lines = [heading];
-	if (entry.task) lines.push(`${theme.fg("muted", "Task:")} ${truncateText(entry.task, CARD_TASK_LIMIT)}`);
-	const meta: string[] = [];
-	if (entry.usage)
-		meta.push(`${entry.usage.toolCount} tools`, `${formatTokens(entry.usage.input + entry.usage.output)} tokens`);
-	if (meta.length > 0) lines.push(theme.fg("dim", meta.join(" · ")));
-	if (expanded && entry.result?.trim()) {
-		lines.push(theme.fg("muted", "Result:"));
-		lines.push(theme.fg("toolOutput", entry.result.trim()));
-	}
-	return lines.join("\n");
-}
-
-const renderTerminalNotification: MessageRenderer = (message, options, theme) => {
-	const entries = normalizeNotificationEntries(message);
-	if (entries.length === 0) {
-		const text = extractMessageText(message);
-		return text ? new Text(text, 1, 1) : undefined;
-	}
-	const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
-	if (entries.length > 1) {
-		box.addChild(new Text(theme.fg("accent", `${entries.length} subagents reached terminal state`), 0, 0));
-		box.addChild(new Spacer(1));
-	}
-	for (let index = 0; index < entries.length; index++) {
-		if (index > 0) box.addChild(new Spacer(1));
-		box.addChild(new Text(notificationCardLines(entries[index]!, theme, options.expanded), 0, 0));
-	}
-	return box;
-};
-
-/**
- * Register the `pi-subagent-notification` card renderer.
- * Call once per extension factory invocation (next to registerAgentTools).
- */
-export function registerNotificationCard(pi: ExtensionAPI): void {
-	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderTerminalNotification);
 }
 
 // ============================================================================
@@ -420,26 +227,8 @@ export function renderAgentResult(
 ): Component {
 	if (!details) return new BoundedText(theme.fg("muted", "No agent details"));
 	if (details.error) return new BoundedText(theme.fg("error", details.error));
-	if (details.records.length === 0 && !details.definitions?.length)
-		return new BoundedText(theme.fg("muted", "No agents"));
-	const sections: string[] = [];
-	if (details.definitions?.length) {
-		sections.push(
-			details.definitions
-				.map(
-					(definition) =>
-						`${theme.fg("accent", definition.name)} ${theme.fg("dim", `[${definition.source}]`)} ${definition.description}`,
-				)
-				.join("\n"),
-		);
-	}
-	if (details.records.length)
-		sections.push(details.records.map((record) => renderRecord(record, options.expanded, theme)).join("\n\n"));
-	let text = sections.join("\n\n");
-	if (details.operation === "output" && details.transcript && options.expanded) {
-		text += `\n\n${theme.fg("muted", "Transcript")}`;
-		text += `\n${theme.fg("toolOutput", details.transcript.trim())}`;
-	}
+	if (details.records.length === 0) return new BoundedText(theme.fg("muted", "No agents"));
+	let text = details.records.map((record) => renderRecord(record, options.expanded, theme)).join("\n\n");
 	if (!options.expanded && details.records.some((record) => record.activities.length > 1)) {
 		text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 	}

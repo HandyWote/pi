@@ -1,13 +1,16 @@
-import type { TranscriptBuffer, TranscriptWindow } from "./transcript-buffer.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 /**
- * Incremental JSONL transcript parsing for the subagent detail view.
+ * JSONL session-file parsing for the subagent detail view.
  *
- * The manager streams agent events into the registry's `TranscriptBuffer`
- * (one complete JSON event per line). Only `message_end` (assistant and
- * toolResult roles) and `tool_result_end` events carry renderable content;
- * every other line (`stderr`, `stdout`, session header, `agent_settled`,
- * malformed JSON, ...) is ignored as noise.
+ * The detail view reads the child session file directly instead of keeping an
+ * in-memory copy. Real pi writes one entry per line (`type: "message"` with a
+ * `message` field); the manager's stdout stream uses `message_end` /
+ * `tool_result_end` for the same content, and both shapes are accepted here.
+ * Only assistant and toolResult messages carry renderable content; every other
+ * entry (session header, model changes, usage, `agent_settled`, malformed
+ * JSON, ...) is ignored as noise.
  */
 
 /** Maximum visible width of a rendered tool-call summary line. */
@@ -41,14 +44,6 @@ export type TranscriptItem = TranscriptTextItem | TranscriptToolCallItem | Trans
 export interface ToolResultSummary {
 	summary: string;
 	isError: boolean;
-}
-
-/** Cursor of an incremental parse: the newest line sequence already parsed. */
-interface TranscriptCacheEntry {
-	items: TranscriptItem[];
-	fromSeq: number;
-	/** Buffer generation at parse time; a mismatch forces a full re-parse. */
-	generation: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -135,7 +130,7 @@ export function summarizeToolResult(content: unknown, isError = false): ToolResu
 	return { summary: flatten(firstTextBlock(content), MAX_RESULT_SUMMARY), isError };
 }
 
-function parseMessageEnd(message: unknown): TranscriptItem[] {
+function parseMessage(message: unknown): TranscriptItem[] {
 	if (!isObject(message)) return [];
 	const role = message.role;
 	if (role !== "assistant" && role !== "toolResult") return [];
@@ -182,77 +177,105 @@ function parseToolResultEnd(message: unknown): TranscriptItem[] {
 function parseLine(line: string): TranscriptItem[] {
 	const trimmed = line.trim();
 	if (!trimmed) return [];
-	let event: unknown;
+	let entry: unknown;
 	try {
-		event = JSON.parse(trimmed);
+		entry = JSON.parse(trimmed);
 	} catch {
 		return [];
 	}
-	if (!isObject(event)) return [];
-	if (event.type === "message_end") return parseMessageEnd(event.message);
-	if (event.type === "tool_result_end") return parseToolResultEnd(event.message);
+	if (!isObject(entry)) return [];
+	// Session files persist `type: "message"`; the child's stdout stream uses
+	// `message_end`. Both carry the same `message` payload.
+	if (entry.type === "message" || entry.type === "message_end") return parseMessage(entry.message);
+	if (entry.type === "tool_result_end") return parseToolResultEnd(entry.message);
 	return [];
 }
 
+const SESSION_FILE_SUFFIX = ".jsonl";
+const NEWLINE = 0x0a;
+
 /**
- * Per-agent incremental transcript cache over the registry's bounded
- * `TranscriptBuffer`. Each `getItems` call parses only the lines appended
- * since the last call (tracked by the buffer's monotonic per-line sequence).
- * When the cursor points at already evicted lines, or the buffer dropped an
- * agent's whole history, the cache restarts from the full remaining buffer so
- * the view stays consistent with what the buffer still holds. Returned item
- * lists are append-only snapshots; callers must not mutate them.
+ * Whether `fileName` is a session file for `sessionId`. Real pi names session
+ * files `<timestamp>_<sessionId>.jsonl`; fixtures use `<sessionId>.jsonl`.
  */
-export class TranscriptCache {
-	private readonly buffer: TranscriptBuffer;
-	private readonly entries = new Map<string, TranscriptCacheEntry>();
-	/** Bumped whenever the buffer drops an agent's entire history. */
-	private generation = 0;
+export function isSessionFile(fileName: string, sessionId: string): boolean {
+	if (!fileName.endsWith(SESSION_FILE_SUFFIX)) return false;
+	const stem = fileName.slice(0, -SESSION_FILE_SUFFIX.length);
+	return stem === sessionId || stem.endsWith(`_${sessionId}`);
+}
 
-	constructor(buffer: TranscriptBuffer) {
-		this.buffer = buffer;
-		buffer.onClear = () => {
-			this.generation += 1;
-		};
+/**
+ * Locate the child session file inside its session directory: the exact
+ * `<sessionId>.jsonl` when present, otherwise the newest timestamped match.
+ * Missing or unreadable directories yield `undefined`.
+ */
+export async function findSessionFile(sessionDir: string, sessionId: string): Promise<string | undefined> {
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(sessionDir);
+	} catch {
+		return undefined;
+	}
+	const matches = entries.filter((name) => isSessionFile(name, sessionId)).sort();
+	const exact = `${sessionId}${SESSION_FILE_SUFFIX}`;
+	const name = matches.includes(exact) ? exact : matches.at(-1);
+	return name === undefined ? undefined : path.join(sessionDir, name);
+}
+
+/**
+ * Incremental reader over one session file. Each `read` parses only the bytes
+ * appended since the previous call, so the detail view can poll cheaply.
+ * Returned item lists are append-only snapshots; callers must not mutate them.
+ */
+export class TranscriptReader {
+	private filePath: string | undefined;
+	private offset = 0;
+	private items: TranscriptItem[] = [];
+
+	/** Drop the cursor and cached items (e.g. when the detail view closes). */
+	reset(): void {
+		this.filePath = undefined;
+		this.offset = 0;
+		this.items = [];
 	}
 
-	/** Drop all cached entries (e.g. when the parent session state is cleared). */
-	clear(): void {
-		this.entries.clear();
-	}
-
-	clearAgent(agentId: string): void {
-		this.entries.delete(agentId);
-	}
-
-	getItems(agentId: string): TranscriptItem[] {
-		const cached = this.entries.get(agentId);
-		const stale = !cached || cached.generation !== this.generation;
-		let window: TranscriptWindow;
-		if (!stale) {
-			window = this.buffer.getLinesSince(agentId, cached.fromSeq);
-		} else {
-			// First read: take the full remaining buffer. lastSeq 0 means the cache
-			// accepts everything still buffered, mirroring a fresh file read.
-			const tail = this.buffer.read(agentId);
-			window = {
-				lines: tail ? tail.split("\n").filter((line) => line.trim()) : [],
-				lastSeq: this.buffer.getLinesSince(agentId, 0).lastSeq,
-				evicted: false,
-			};
+	/** Items in `filePath`, including everything read on earlier calls. */
+	read(filePath: string): TranscriptItem[] {
+		if (filePath !== this.filePath) {
+			this.reset();
+			this.filePath = filePath;
 		}
-		const parsed: TranscriptItem[] = [];
-		for (const line of window.lines) {
-			const found = parseLine(line);
-			if (found.length > 0) parsed.push(...found);
+		let fd: number;
+		try {
+			fd = fs.openSync(filePath, "r");
+		} catch {
+			// The file may not exist yet; the caller retries on the next tick.
+			return this.items;
 		}
-		let items: TranscriptItem[];
-		if (!stale && !window.evicted) {
-			items = window.lines.length === 0 ? cached.items : cached.items.concat(parsed);
-		} else {
-			items = parsed;
+		try {
+			const { size } = fs.fstatSync(fd);
+			// A replace/truncate restarts the stream instead of leaving a stale cursor.
+			if (size < this.offset) {
+				this.offset = 0;
+				this.items = [];
+			}
+			if (size === this.offset) return this.items;
+			const buffer = Buffer.alloc(size - this.offset);
+			const read = fs.readSync(fd, buffer, 0, buffer.length, this.offset);
+			const newline = buffer.subarray(0, read).lastIndexOf(NEWLINE);
+			// Only a partial line so far: keep the cursor and wait for the rest.
+			if (newline < 0) return this.items;
+			const complete = buffer.subarray(0, newline + 1);
+			this.offset += complete.length;
+			const parsed: TranscriptItem[] = [];
+			for (const line of complete.toString("utf8").split("\n")) {
+				const found = parseLine(line);
+				if (found.length > 0) parsed.push(...found);
+			}
+			if (parsed.length > 0) this.items = this.items.concat(parsed);
+			return this.items;
+		} finally {
+			fs.closeSync(fd);
 		}
-		this.entries.set(agentId, { items, fromSeq: window.lastSeq, generation: this.generation });
-		return items;
 	}
 }

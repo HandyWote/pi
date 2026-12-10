@@ -59,23 +59,15 @@ describe("renderAgentResult", () => {
 	it.each([20, 120])("keeps every dynamic line within a %i-column viewport", (width) => {
 		const component = renderAgentResult(
 			{
-				operation: "output",
+				operation: "start",
 				records: [record()],
-				definitions: [
-					{
-						name: "worker",
-						source: "user",
-						description: "a discoverable definition description that is intentionally wider than the viewport",
-					},
-				],
-				transcript: "transcript line that is also deliberately long",
 			},
 			{ expanded: true, isPartial: false },
 			theme,
 		);
 		const lines = component.render(width);
 
-		expect(lines.length).toBeGreaterThan(5);
+		expect(lines.length).toBeGreaterThanOrEqual(5);
 		expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
 	});
 });

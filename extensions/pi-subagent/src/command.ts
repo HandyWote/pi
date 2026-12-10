@@ -26,11 +26,8 @@ async function manageAgent(manager: AgentManager, record: AgentRecord, ctx: Exte
 	actions.push("Close");
 	const action = await ctx.ui.select(`${record.definition.name} > ${record.task}`, actions);
 	if (action === "Inspect output") {
-		const output = await manager.output(record.agentId, false, 0);
-		ctx.ui.notify(
-			`${describe(output.record)}${output.transcript ? `\n\n${output.transcript}` : ""}`,
-			output.record.status === "failed" ? "error" : "info",
-		);
+		const current = manager.get(record.agentId) ?? record;
+		ctx.ui.notify(describe(current), current.status === "failed" ? "error" : "info");
 	} else if (action === "Stop") {
 		const stopped = await manager.stop(record.agentId);
 		ctx.ui.notify(`${stopped.agentId} stopped`, "info");

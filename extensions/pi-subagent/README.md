@@ -10,11 +10,11 @@ This package is independent from task-list extensions. It does not import Todo c
 pi install npm:@handy_wote/pi-subagent
 ```
 
-The extension registers `agent_start`, `agent_list`, `agent_output`, `agent_stop`, and `agent_resume`, plus the `/agents` command and `--subagent-concurrency` flag. In TUI mode `/agents` opens an interactive management view (list, live status detail, stop with `x`, resume with `r`); non-TUI modes keep the select-menu flow. Concurrency defaults to 4 and is capped at 8. Failed agents are never retried automatically.
+The extension registers `agent_start`, `agent_note`, `agent_stop`, and `agent_resume`, plus the `/agents` command and `--subagent-concurrency` flag. In TUI mode `/agents` opens an interactive management view (list, live status detail, stop with `x`, resume with `r`); non-TUI modes keep the select-menu flow. Concurrency defaults to 4 and is capped at 8. Failed agents are never retried automatically.
 
 ## Agent Definitions
 
-The built-in `worker` and `explore` agents are available without configuration. `worker` handles implementation and investigation with the parent's available tools except subagent orchestration tools. `explore` is limited to available read-only tools and is not used for claimed Todo work. User agents live in `~/.pi/agent/agents/*.md`. Project agents live in the nearest `.pi/agents/*.md` directory.
+The built-in `worker` and `explore` agents are available without configuration. `worker` handles implementation and investigation with the parent's available tools except orchestration (`agent_start`, `agent_stop`, `agent_resume`); `agent_note` stays available so workers can coordinate. `explore` is limited to available read-only tools and is not used for claimed Todo work. User agents live in `~/.pi/agent/agents/*.md`. Project agents live in the nearest `.pi/agents/*.md` directory.
 
 ```markdown
 ---
@@ -34,13 +34,15 @@ Definitions are resolved with `built-in < user < project` precedence. Project de
 
 ## Operation
 
-Foreground starts block until all requested agents finish. Background starts return stable IDs immediately and post one completion notification per agent, batched into a single follow-up when several agents finish within a short window. Completion follow-ups are bounded historical snapshots; the parent is instructed to query `agent_list`, optional `todo_list`, and `agent_output` before acting on one. A batch may contain up to eight items and runs under the same concurrency limit. Tool guidance directs the model to use one background batch when two or more independent tasks have clear ownership boundaries.
+Foreground starts block until all requested agents finish. Background starts return stable IDs immediately; the result is never inlined. When a background agent reaches a terminal state the extension appends one completion note (a pointer to the agent ID, status, and session files) to the parent session's notes channel. A batch may contain up to eight items and runs under the same concurrency limit. Tool guidance directs the model to use one background batch when two or more independent tasks have clear ownership boundaries.
 
-`agent_output` can poll or block with a timeout. `agent_stop` preserves partial output. `agent_resume` reuses the stable agent ID and child session; it fails instead of silently starting fresh when the durable child session is missing or invalid. Resuming a project agent repeats the current trust check. Resume is session-scoped: follow-up work belongs to the current session, and the underlying state is removed when the session ends.
+`agent_note` writes one note to the shared notes channel: `to` is a known agent ID, the parent session ID, or `all`. Notes addressed to the running session are injected as a custom message; notes addressed elsewhere stay in the file and are delivered when the target starts (offline mailbox). The sender is inferred from the session, and unknown recipients are rejected. Notes are pointers or instructions, never results: after a completion note the parent decides whether to read the child session file (or the registry) at all.
+
+`agent_stop` preserves partial output. `agent_resume` reuses the stable agent ID and child session; it fails instead of silently starting fresh when the durable child session is missing or invalid. Resuming a project agent repeats the current trust check. Resume is session-scoped: follow-up work belongs to the current session, and the underlying state is removed when the session ends.
 
 ## State Lifecycle
 
-State lives under the pi agent directory in `subagents/` (registry, child sessions, prompts, and temporary worktrees) and is scoped to the parent session: it is created on session start and deleted on `session_shutdown` (children are terminated, then the session's records, child sessions, prompts, and worktree branches are removed). Agent transcripts are not written to disk; each agent keeps a bounded in-memory buffer (200KB per agent, oldest lines evicted first) that lives for the parent process lifetime. Finished agents leave no history behind — the completion summary is already part of the main conversation.
+State lives under the pi agent directory in `subagents/` and is scoped to the parent session: `registries/<parentSessionId>.json` (status index with task and session-file paths), `notes/<parentSessionId>.jsonl` (the notes channel), `sessions/<agentId>/*.jsonl` (the full child session record), prompts, and temporary worktrees. It is created on session start and deleted on `session_shutdown` (children are terminated, then the session's records, notes, sessions, prompts, and worktree branches are removed). Child session files are the only execution record: the `/agents` detail view parses them directly, and any agent can read or grep them.
 
 If the parent crashes, the next `initialize()` finds the leftover registry, terminates any orphan children (queued children are located by their random `--session-id <agentId>` argument; running children by PID plus process start token, with `/proc` and a `ps` fallback on Unix and PowerShell on Windows), and then clears the leftover state instead of resuming it. Recovery stops with an explicit error when a live process cannot be identified safely.
 

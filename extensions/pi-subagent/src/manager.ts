@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { Message } from "@earendil-works/pi-ai";
+import { appendNote, notesFilePath } from "./notes.ts";
 import { AgentRegistry, type ParentProcessIdentity } from "./registry.ts";
 import { SUPERVISOR_FD_ENV, SUPERVISOR_STDIO_SLOT } from "./supervisor-watchdog.ts";
 import {
@@ -11,7 +12,6 @@ import {
 	type AgentDefinition,
 	type AgentLifecycleEvent,
 	type AgentMode,
-	type AgentOutput,
 	type AgentRecord,
 	type AgentStatus,
 	emptyUsage,
@@ -24,6 +24,8 @@ const MAX_CONCURRENCY = 8;
 const MAX_ACTIVITIES = 20;
 const SUBAGENT_COMMAND_ENV = "PI_SUBAGENT_COMMAND";
 const SUBAGENT_PREFIX_ARGS_ENV = "PI_SUBAGENT_PREFIX_ARGS";
+/** State root handed to child sessions; the parent injects it at spawn. */
+export const SUBAGENT_ROOT_DIR_ENV = "PI_SUBAGENT_ROOT_DIR";
 const WORKER_MODELS_FILE = "worker-models.json";
 /** Residue from foreign sessions younger than this is assumed to belong to concurrent live sessions. */
 const STALE_REGISTRY_MS = 7 * 24 * 3600 * 1000;
@@ -108,6 +110,8 @@ export async function writeWorkerModels(rootDir: string, refs: readonly WorkerMo
 export interface AgentManagerOptions {
 	rootDir: string;
 	parentSessionId: string;
+	/** Absolute path of the main session's `.jsonl` transcript, recorded on every agent record. */
+	parentSessionFile?: string;
 	defaultCwd: string;
 	concurrency?: number;
 	invocation?: PiInvocation;
@@ -359,7 +363,6 @@ export class AgentManager {
 	private readonly worktrees: WorktreeService;
 	private readonly queue: PendingRun[] = [];
 	private readonly active = new Map<string, ActiveRun>();
-	private readonly completions = new Map<string, Promise<AgentRecord>>();
 	private readonly listeners = new Set<(event: AgentLifecycleEvent) => void>();
 	private shuttingDown = false;
 
@@ -445,6 +448,7 @@ export class AgentManager {
 			agentId,
 			runId: randomUUID(),
 			parentSessionId: this.options.parentSessionId,
+			parentSessionFile: this.options.parentSessionFile,
 			definition,
 			task: input.task,
 			mode: input.mode,
@@ -538,30 +542,6 @@ export class AgentManager {
 		return active.completion;
 	}
 
-	async output(agentId: string, block: boolean, timeoutMs: number): Promise<AgentOutput> {
-		let record = this.registry.get(agentId);
-		if (!record) throw new Error(`Unknown agent: ${agentId}`);
-		if (block && !isTerminalStatus(record.status)) {
-			const completion = this.completions.get(agentId);
-			if (completion) {
-				await new Promise<void>((resolve) => {
-					const timer = setTimeout(resolve, timeoutMs);
-					timer.unref();
-					completion.then(() => {
-						clearTimeout(timer);
-						resolve();
-					});
-				});
-				record = this.registry.get(agentId) ?? record;
-			}
-		}
-		return {
-			record,
-			transcript: this.registry.readTranscript(agentId),
-			ready: isTerminalStatus(record.status),
-		};
-	}
-
 	async shutdown(): Promise<void> {
 		this.shuttingDown = true;
 		const queued = this.queue.splice(0);
@@ -636,6 +616,9 @@ export class AgentManager {
 				await this.clearRecordState(record, retainedWorktrees);
 			}
 			await fs.promises.rm(registryPath, { force: true });
+			// Notes belong to the session that owns the registry, so they are
+			// reclaimed together with it.
+			await fs.promises.rm(notesFilePath(this.rootDir, parentSessionId), { force: true });
 			sweptRegistries++;
 		}
 		if (sweptRegistries > 0)
@@ -802,19 +785,18 @@ export class AgentManager {
 	private async clearState(): Promise<void> {
 		const records = this.registry.list();
 		for (const record of records) {
-			// Transcripts are process-local memory owned by the buffer; drop them here.
-			this.registry.transcripts.clear(record.agentId);
 			await fs.promises.rm(record.childSessionDir, { recursive: true, force: true });
 			await fs.promises.rm(path.join(this.rootDir, "prompts", `${record.agentId}.md`), { force: true });
 			await this.cleanupWorktreeForRecord(record);
 			await this.deleteBranchBestEffort(record);
 		}
 		await fs.promises.rm(this.registry.registryPath, { force: true });
+		await fs.promises.rm(notesFilePath(this.rootDir, this.registry.parentSessionId), { force: true });
 		// The worker-pool snapshot is shared configuration, not session state;
 		// it survives shutdown so the pool does not reset on every exit.
 		// Remove now-empty session directories. rmdir only succeeds when a directory
 		// is empty, so parallel sessions sharing the root keep their own state.
-		for (const directory of ["sessions", "prompts", "registries", "worktrees", ""]) {
+		for (const directory of ["sessions", "prompts", "registries", "worktrees", "notes", ""]) {
 			try {
 				await fs.promises.rmdir(path.join(this.rootDir, directory));
 			} catch {
@@ -937,6 +919,7 @@ export class AgentManager {
 				parentSessionId: record.parentSessionId,
 				metadata: record.metadata,
 			}),
+			[SUBAGENT_ROOT_DIR_ENV]: this.options.rootDir,
 		};
 		const child = spawn(
 			this.invocation.command,
@@ -970,11 +953,7 @@ export class AgentManager {
 		});
 		const stdoutEnded = new Promise<void>((resolve) => childStdout.once("end", resolve));
 		childStderr.on("data", (chunk: Buffer) => {
-			const text = chunk.toString("utf8");
-			stderrBuffer += text;
-			processing = processing.then(() => {
-				this.registry.appendTranscript(agentId, { type: "stderr", text, timestamp: Date.now() });
-			});
+			stderrBuffer += chunk.toString("utf8");
 		});
 		const stderrEnded = new Promise<void>((resolve) => childStderr.once("end", resolve));
 		const exitPromise = new Promise<
@@ -1048,7 +1027,6 @@ export class AgentManager {
 		} catch {
 			event = { type: "stdout", text: line, timestamp: Date.now() };
 		}
-		this.registry.appendTranscript(agentId, event);
 		if (!isRecord(event)) return false;
 		if (event.type === "agent_settled") return true;
 		if (event.type !== "message_end" && event.type !== "tool_result_end") return false;
@@ -1125,6 +1103,7 @@ export class AgentManager {
 		const event = this.publish(record);
 		if (record.mode === "background" && !record.notified) {
 			record = await this.registry.update(agentId, (entry) => ({ ...entry, notified: true }));
+			this.writeCompletionNote(record);
 			try {
 				this.options.onTerminal?.(record, event);
 			} catch {
@@ -1132,9 +1111,31 @@ export class AgentManager {
 			}
 		}
 		this.active.delete(agentId);
-		this.completions.delete(agentId);
 		this.drain();
 		return record;
+	}
+
+	/**
+	 * Append the completion note a background agent leaves for its parent: a
+	 * one-line pointer to the terminal state and the durable session files. It
+	 * carries no result text and no instruction - the parent decides whether to
+	 * read the child session. Notes are the transport; the parent-side watcher
+	 * injects them.
+	 */
+	private writeCompletionNote(record: AgentRecord): void {
+		const sessionFile = record.childSessionPath ? `, session file: ${record.childSessionPath}` : "";
+		const text = `Subagent ${record.agentId} ${record.status}. Session dir: ${record.childSessionDir}${sessionFile}`;
+		try {
+			appendNote(notesFilePath(this.rootDir, record.parentSessionId), {
+				to: record.parentSessionId,
+				from: record.agentId,
+				text,
+			});
+		} catch (error: unknown) {
+			console.error(
+				`[pi-subagent] cannot append completion note for ${record.agentId}: ${error instanceof Error ? error.message : error}`,
+			);
+		}
 	}
 
 	private publish(record: AgentRecord): AgentLifecycleEvent {
@@ -1189,7 +1190,6 @@ export class AgentManager {
 			removeAbortListener = () => signal.removeEventListener("abort", abort);
 		}
 		this.queue.push({ agentId: record.agentId, prompt, resolve: completionResolve, removeAbortListener });
-		this.completions.set(record.agentId, completion);
 		if (signal?.aborted) abort();
 		this.drain();
 		return { record, completion, detachAbort: removeAbortListener };

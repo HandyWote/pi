@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getAssistantTexts, getMessageText, type Harness } from "../../../test/harness.ts";
 import { createPiSubagent } from "../src/index.ts";
 import { AgentManager } from "../src/manager.ts";
+import { appendNote, NOTE_CUSTOM_TYPE, notesFilePath, readNotes } from "../src/notes.ts";
 import type { AgentToolDetails } from "../src/render.ts";
 
 const fakePiPath = fileURLToPath(new URL("fixtures/fake-pi.mjs", import.meta.url));
@@ -69,9 +70,10 @@ describe("pi-subagent extension", () => {
 		const ui = { ...baseUI, confirm, notify, select };
 		await harness.session.bindExtensions({ uiContext: ui, mode: "tui" });
 
-		expect(harness.session.getAllTools().map((tool) => tool.name)).toEqual(
-			expect.arrayContaining(["agent_start", "agent_list", "agent_output", "agent_stop", "agent_resume"]),
-		);
+		const toolNames = harness.session.getAllTools().map((tool) => tool.name);
+		expect(toolNames).toEqual(expect.arrayContaining(["agent_start", "agent_note", "agent_stop", "agent_resume"]));
+		expect(toolNames).not.toContain("agent_list");
+		expect(toolNames).not.toContain("agent_output");
 		expect(harness.session.extensionRunner.getRegisteredCommands().map((command) => command.name)).toContain(
 			"agents",
 		);
@@ -106,8 +108,15 @@ describe("pi-subagent extension", () => {
 			metadata: { correlation: "opaque" },
 		});
 		const details = launched.details as AgentToolDetails;
-		const agentId = details.records[0]!.agentId;
+		const record = details.records[0]!;
+		const agentId = record.agentId;
 		commandAgentId = agentId;
+		const pointer = getMessageText(launched);
+		expect(pointer).toContain(`Agent ${agentId}: queued`);
+		expect(pointer).toContain(`Registry: ${managers[0]!.registry.registryPath}`);
+		expect(pointer).toContain(`Session dir: ${record.childSessionDir}`);
+		expect(pointer).toContain(`Notes: ${notesFilePath(stateRoot, "e2e-parent")}`);
+		expect(pointer).not.toContain("Inspect output");
 		await waitForTerminal(managers[0]!, agentId);
 		for (let attempt = 0; attempt < 200 && notify.mock.calls.length === 0; attempt++)
 			await new Promise((resolve) => setTimeout(resolve, 5));
@@ -116,28 +125,17 @@ describe("pi-subagent extension", () => {
 		await vi.waitFor(
 			() => {
 				const notification = harness.session.messages.find(
-					(message) => message.role === "custom" && message.customType === "pi-subagent-notification",
+					(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
 				);
-				expect(getMessageText(notification)).toContain('Agent "E2E worker" completed');
-				expect(getMessageText(notification)).toContain("Result available via agent_list");
-				expect(getMessageText(notification)).toContain("call agent_list");
+				expect(getMessageText(notification)).toContain(`Subagent ${agentId} completed`);
+				expect(getMessageText(notification)).toContain("Session dir:");
 			},
 			{ timeout: 5000, interval: 10 },
 		);
 		expect(getAssistantTexts(harness)).toContain("notification handled");
 		expect(managers[0]!.get(agentId)).toMatchObject({ status: "completed" });
-		const listTool = harness.session.state.tools.find((tool) => tool.name === "agent_list");
 		const resumeTool = harness.session.state.tools.find((tool) => tool.name === "agent_resume");
-		if (!listTool || !resumeTool) throw new Error("Agent list and resume tools were not active");
-		const listed = await listTool.execute("list", {});
-		expect(listed.content[0]).toMatchObject({ text: expect.stringContaining("worker [project]: E2E worker") });
-		expect(listed.content[0]).toMatchObject({ text: expect.stringContaining(agentId) });
-		expect((listed.details as AgentToolDetails).definitions?.[0]).toEqual({
-			name: "worker",
-			source: "project",
-			description: "E2E worker",
-		});
-		expect(JSON.stringify((listed.details as AgentToolDetails).definitions)).not.toContain("Do the delegated work");
+		if (!resumeTool) throw new Error("Agent resume tool was not active");
 		harness.session.extensionRunner.setUIContext(ui, "print");
 		await harness.session.prompt("/agents");
 		expect(select.mock.calls[0]?.[1]).toEqual(
@@ -149,13 +147,6 @@ describe("pi-subagent extension", () => {
 		const revoked = await resumeTool.execute("revoked", { agentId, prompt: "must not run", mode: "background" });
 		expect(revoked.content[0]).toMatchObject({ text: expect.stringContaining("not trusted") });
 		expect(managers[0]!.get(agentId)?.status).toBe("completed");
-		const hiddenList = await listTool.execute("untrusted-list", {});
-		const hiddenText = JSON.stringify(hiddenList);
-		expect(hiddenText).not.toContain("E2E worker");
-		expect(hiddenText).not.toContain("Do the delegated work");
-		expect(hiddenList.content[0]).toMatchObject({
-			text: expect.stringContaining("worker [built-in]"),
-		});
 		await harness.session.prompt("/agents");
 		expect(select.mock.calls.at(-1)?.[1]).toEqual(
 			expect.arrayContaining([
@@ -239,21 +230,22 @@ describe("pi-subagent extension", () => {
 			mode: "background",
 			scope: "user",
 		});
-		expect(launched.content[0]).toMatchObject({ text: expect.stringContaining("Launched") });
+		expect(launched.content[0]).toMatchObject({ text: expect.stringContaining("Agent ") });
 		const records = (launched.details as AgentToolDetails).records;
 		for (const record of records) await waitForTerminal(manager!, record.agentId);
 		await vi.waitFor(
 			() => {
-				const notifications = harness.session.messages.filter(
-					(message) => message.role === "custom" && message.customType === "pi-subagent-notification",
+				const injections = harness.session.messages.filter(
+					(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
 				);
-				expect(notifications).toHaveLength(1);
-				const text = getMessageText(notifications[0]);
-				expect(text).toContain("3 subagents reached terminal state");
-				for (const record of records) expect(text).toContain(record.agentId);
+				expect(injections).toHaveLength(1);
+				const text = getMessageText(injections[0]);
+				for (const record of records) expect(text).toContain(`Subagent ${record.agentId} completed`);
 			},
 			{ timeout: 5000, interval: 10 },
 		);
+		// Three notes, all injected as one merged message.
+		expect(readNotes(notesFilePath(stateRoot, "e2e-parent"))).toHaveLength(3);
 		expect(getAssistantTexts(harness)).toContain("merged notification handled");
 
 		harness.appendResponses([fauxAssistantMessage("separated notification handled")]);
@@ -267,14 +259,15 @@ describe("pi-subagent extension", () => {
 		await waitForTerminal(manager!, separatedRecord.agentId);
 		await vi.waitFor(
 			() => {
-				const notifications = harness.session.messages.filter(
-					(message) => message.role === "custom" && message.customType === "pi-subagent-notification",
+				const injections = harness.session.messages.filter(
+					(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
 				);
-				expect(notifications).toHaveLength(2);
-				expect(getMessageText(notifications[1])).toContain("delay:20 separated");
+				expect(injections).toHaveLength(2);
+				expect(getMessageText(injections[1])).toContain(`Subagent ${separatedRecord.agentId} completed`);
 			},
 			{ timeout: 5000, interval: 10 },
 		);
+		expect(readNotes(notesFilePath(stateRoot, "e2e-parent"))).toHaveLength(4);
 		expect(getAssistantTexts(harness)).toContain("separated notification handled");
 	});
 
@@ -310,9 +303,8 @@ describe("pi-subagent extension", () => {
 		);
 		await harness.session.bindExtensions({});
 		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		const outputTool = harness.session.state.tools.find((tool) => tool.name === "agent_output");
 		const stopTool = harness.session.state.tools.find((tool) => tool.name === "agent_stop");
-		if (!startTool || !outputTool || !stopTool) throw new Error("Agent execution tools were not active");
+		if (!startTool || !stopTool) throw new Error("Agent execution tools were not active");
 		const background = await startTool.execute("background", {
 			agent: "worker",
 			task: "ignore-term delay:10000",
@@ -322,14 +314,8 @@ describe("pi-subagent extension", () => {
 		const backgroundId = (background.details as AgentToolDetails).records[0]!.agentId;
 		for (let attempt = 0; attempt < 500 && manager?.get(backgroundId)?.status !== "running"; attempt++)
 			await new Promise((resolve) => setTimeout(resolve, 5));
-		const runningOutput = await outputTool.execute("running-output", {
-			agentId: backgroundId,
-			block: false,
-		});
-		expect(runningOutput.content[0]).toMatchObject({ text: expect.stringContaining("Result: not_ready") });
 		await stopTool.execute("stop", { agentId: backgroundId });
-		const terminalOutput = await outputTool.execute("terminal-output", { agentId: backgroundId, block: true });
-		expect(terminalOutput.content[0]).toMatchObject({ text: expect.stringContaining("stopped") });
+		expect(manager?.get(backgroundId)?.status).toBe("stopped");
 
 		const existingAgentIds = new Set(manager?.list().map((record) => record.agentId) ?? []);
 		const controller = new AbortController();
@@ -434,9 +420,129 @@ describe("pi-subagent extension", () => {
 				worktreePath: undefined,
 				cleanupError: undefined,
 			});
-			expect(manager!.registry.readTranscript(record.agentId)).toContain(
+			expect(fs.readFileSync(terminal.childSessionPath!, "utf8")).toContain(
 				path.join(extraRoots[0]!, "worktrees", record.agentId, "packages", "worker"),
 			);
+		}
+	});
+
+	it("injects notes addressed to the main session and ignores other recipients", async () => {
+		let stateRoot = "";
+		const harness = await createHarness({
+			extensionFactories: [
+				{
+					name: "pi-subagent",
+					factory: createPiSubagent({
+						notificationDebounceMs: 30,
+						createManager: (options) => {
+							return new AgentManager({
+								...options,
+								rootDir: stateRoot,
+								parentSessionId: "e2e-parent",
+								invocation: { command: process.execPath, prefixArgs: [fakePiPath] },
+								killGraceMs: 40,
+							});
+						},
+					}),
+				},
+			],
+		});
+		harnesses.push(harness);
+		stateRoot = path.join(harness.tempDir, "subagent-state");
+		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
+		harness.setResponses([fauxAssistantMessage("parent note handled")]);
+		await harness.session.bindExtensions({});
+		const filePath = notesFilePath(stateRoot, "e2e-parent");
+
+		appendNote(filePath, { to: "agent-elsewhere", from: "agent-a", text: "private to someone else" });
+		appendNote(filePath, { to: "e2e-parent", from: "agent-a", text: "status update for the main session" });
+		appendNote(filePath, { to: "e2e-parent", from: "e2e-parent", text: "echo of my own note" });
+
+		await vi.waitFor(
+			() => {
+				const injections = harness.session.messages.filter(
+					(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
+				);
+				expect(injections).toHaveLength(1);
+				expect(getMessageText(injections[0])).toContain("status update for the main session");
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+		const injected = harness.session.messages
+			.filter((message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE)
+			.map((message) => getMessageText(message))
+			.join("\n");
+		expect(injected).not.toContain("private to someone else");
+		expect(injected).not.toContain("echo of my own note");
+		expect(getAssistantTexts(harness)).toContain("parent note handled");
+	});
+
+	it("delivers child notes from the offline backlog and live appends without debouncing", async () => {
+		const rootDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-child-notes-")), "state");
+		extraRoots.push(path.dirname(rootDir));
+		const parentSessionId = "parent-child-notes";
+		const agentId = "agent-child-notes";
+		const filePath = notesFilePath(rootDir, parentSessionId);
+		appendNote(filePath, { to: agentId, from: parentSessionId, text: "queued while offline" });
+		appendNote(filePath, { to: "agent-other", from: parentSessionId, text: "not for this agent" });
+		appendNote(filePath, { to: agentId, from: agentId, text: "echo from self" });
+		const previousRoot = process.env.PI_SUBAGENT_ROOT_DIR;
+		const previousContext = process.env.PI_AGENT_CONTEXT;
+		process.env.PI_SUBAGENT_ROOT_DIR = rootDir;
+		process.env.PI_AGENT_CONTEXT = JSON.stringify({
+			version: 2,
+			agentId,
+			runId: "run-child-notes",
+			parentSessionId,
+			metadata: {},
+		});
+		try {
+			const harness = await createHarness({
+				extensionFactories: [{ name: "pi-subagent", factory: createPiSubagent() }],
+			});
+			harnesses.push(harness);
+			process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
+			harness.setResponses([
+				fauxAssistantMessage("backlog note handled"),
+				fauxAssistantMessage("live child note handled"),
+			]);
+			await harness.session.bindExtensions({});
+
+			await vi.waitFor(
+				() => {
+					const injections = harness.session.messages.filter(
+						(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
+					);
+					expect(injections).toHaveLength(1);
+					expect(getMessageText(injections[0])).toContain("queued while offline");
+				},
+				{ timeout: 5000, interval: 10 },
+			);
+			expect(getAssistantTexts(harness)).toContain("backlog note handled");
+
+			appendNote(filePath, { to: agentId, from: parentSessionId, text: "live instruction" });
+			await vi.waitFor(
+				() => {
+					const injections = harness.session.messages.filter(
+						(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
+					);
+					expect(injections).toHaveLength(2);
+					expect(getMessageText(injections[1])).toContain("live instruction");
+				},
+				{ timeout: 5000, interval: 10 },
+			);
+			const injected = harness.session.messages
+				.filter((message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE)
+				.map((message) => getMessageText(message))
+				.join("\n");
+			expect(injected).not.toContain("not for this agent");
+			expect(injected).not.toContain("echo from self");
+			expect(getAssistantTexts(harness)).toContain("live child note handled");
+		} finally {
+			if (previousRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_DIR;
+			else process.env.PI_SUBAGENT_ROOT_DIR = previousRoot;
+			if (previousContext === undefined) delete process.env.PI_AGENT_CONTEXT;
+			else process.env.PI_AGENT_CONTEXT = previousContext;
 		}
 	});
 });

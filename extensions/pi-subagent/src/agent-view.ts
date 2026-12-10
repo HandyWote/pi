@@ -13,7 +13,7 @@ import {
 import { EntityList, type EntityListTheme } from "./entity-list.ts";
 import type { AgentManager } from "./manager.ts";
 import { formatAgentRow, formatDuration } from "./render.ts";
-import { TranscriptCache, type TranscriptItem } from "./transcript-view.ts";
+import { findSessionFile, type TranscriptItem, TranscriptReader } from "./transcript-view.ts";
 import { type AgentDefinition, type AgentRecord, type AgentStatus, isTerminalStatus } from "./types.ts";
 
 const MAX_LIST_VISIBLE = 12;
@@ -21,7 +21,7 @@ const MAX_LIST_VISIBLE = 12;
 const DETAIL_CHROME_ROWS = 5;
 /** Fallback viewport height when the terminal height cannot be read. */
 const FALLBACK_VIEWPORT = 20;
-/** Poll cadence for transcript refresh while the detail view is open. */
+/** Poll cadence for session-file refresh while the detail view is open. */
 const REFRESH_INTERVAL_MS = 250;
 /** Maximum transcript items rendered (protects long sessions). */
 const MAX_DETAIL_ITEMS = 500;
@@ -140,9 +140,10 @@ interface ComponentOptions extends AgentViewOptions {
  * session. The header (status glyph, usage, duration) re-reads
  * `manager.get(agentId)` every frame; the body renders transcript items
  * (assistant text via Markdown, compact tool-call rows, dim result rows)
- * incrementally parsed from the agent's in-memory transcript buffer, polled
- * on a timer while the layer is open. Running agents auto-follow the tail;
- * scrolling up pauses the follow and `G` re-enables it.
+ * parsed from the child session file on disk, polled on a timer while the
+ * layer is open. The file is the recorded `childSessionPath` or, mid-run, the
+ * session file found in `childSessionDir`. Running agents auto-follow the
+ * tail; scrolling up pauses the follow and `G` re-enables it.
  *
  * Operations: `x` stops queued/running agents; `r`
  * (`app.agent.resume`) resumes terminal agents, closing the view first so the
@@ -161,7 +162,7 @@ export class AgentViewComponent implements Component, Focusable {
 	private readonly notify: AgentViewCallbacks["notify"];
 	private readonly done: (result: undefined) => void;
 	private readonly list: EntityList;
-	private readonly transcriptCache: TranscriptCache;
+	private readonly transcriptReader = new TranscriptReader();
 	private readonly markdownTheme: MarkdownTheme;
 	private recordsById = new Map<string, AgentRecord>();
 	private listSignature = "";
@@ -194,7 +195,6 @@ export class AgentViewComponent implements Component, Focusable {
 		this.notify = options.notify;
 		this.done = options.done;
 		this.markdownTheme = getMarkdownTheme();
-		this.transcriptCache = new TranscriptCache(options.manager.registry.transcripts);
 
 		this.list = new EntityList([], {
 			theme: entityListTheme(options.theme),
@@ -221,7 +221,7 @@ export class AgentViewComponent implements Component, Focusable {
 
 	dispose(): void {
 		this.stopRefreshTimer();
-		this.transcriptCache.clear();
+		this.transcriptReader.reset();
 	}
 
 	invalidate(): void {
@@ -330,6 +330,7 @@ export class AgentViewComponent implements Component, Focusable {
 		this.detailAgentId = agentId;
 		this.layer = "detail";
 		this.detailItems = [];
+		this.transcriptReader.reset();
 		this.scrollTop = 0;
 		this.followTail = true;
 		void this.refreshTranscript();
@@ -357,16 +358,20 @@ export class AgentViewComponent implements Component, Focusable {
 	}
 
 	/**
-	 * Pull new transcript items into the cached snapshot. Parsing happens off
-	 * the render path: the async fetch resolves, updates state, and requests a
-	 * re-render, so `render` always uses the last snapshot (no flicker).
+	 * Pull new items from the child session file into the snapshot. Parsing
+	 * happens off the render path: the async read resolves, updates state, and
+	 * requests a re-render, so `render` always uses the last snapshot.
 	 */
 	private async refreshTranscript(): Promise<void> {
 		const record = this.detailRecord();
-		if (!record || !this.detailAgentId) return;
+		const agentId = this.detailAgentId;
+		if (!record || !agentId) return;
 		try {
-			const items = this.transcriptCache.getItems(record.agentId);
-			if (this.layer !== "detail" || this.detailAgentId !== record.agentId) return;
+			const filePath =
+				record.childSessionPath ?? (await findSessionFile(record.childSessionDir, record.childSessionId));
+			if (!filePath) return;
+			const items = this.transcriptReader.read(filePath);
+			if (this.layer !== "detail" || this.detailAgentId !== agentId) return;
 			this.detailItems = items.slice(-MAX_DETAIL_ITEMS);
 			this.tui.requestRender();
 		} catch {

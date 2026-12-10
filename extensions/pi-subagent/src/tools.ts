@@ -5,9 +5,8 @@ import { discoverAgents, loadAgentPrompt } from "./agents.ts";
 import { approveProjectAgents } from "./approval.ts";
 import { resolveBuiltInAgentTools } from "./built-in-agents.ts";
 import { type AgentManager, SUBAGENT_ROOT_DIR_ENV } from "./manager.ts";
-import { appendNote, notesFilePath } from "./notes.ts";
-import { AgentRegistry } from "./registry.ts";
 import { type AgentToolDetails, BoundedText, renderAgentResult } from "./render.ts";
+import { appendNoteLine, latestAgentLines, readSharedLines, sharedFilePath } from "./shared.ts";
 import {
 	type AgentDefinition,
 	type AgentIsolation,
@@ -58,7 +57,7 @@ function textResult(text: string, details: AgentToolDetails, isError = false): T
 
 function requireManager(getManager: () => AgentManager | undefined): AgentManager {
 	const manager = getManager();
-	if (!manager) throw new Error("Subagent registry is unavailable for this session");
+	if (!manager) throw new Error("Subagent manager is unavailable for this session");
 	return manager;
 }
 
@@ -82,17 +81,14 @@ function validateDefinition(pi: ExtensionAPI, ctx: ExtensionContext, definition:
 }
 
 function pointerText(record: AgentRecord, manager: AgentManager): string {
-	const lines = [
-		`Agent ${record.agentId}: ${record.status}`,
-		`Registry: ${manager.registry.registryPath}`,
-		`Session dir: ${record.childSessionDir}`,
-		`Notes: ${notesFilePath(manager.rootDir, manager.registry.parentSessionId)}`,
-	];
+	// The one pointer agents need: the session's shared file. Everything else
+	// (state, notes, session-file references) is a line inside it.
+	const lines = [`Agent ${record.agentId}: ${record.status}`, `Shared: ${manager.sharedFilePath}`];
 	if (record.childSessionPath) lines.push(`Session file: ${record.childSessionPath}`);
 	return lines.join("\n");
 }
 
-/** Sender identity and notes channel for the session this tool call runs in. */
+/** Sender identity and shared file for the session this tool call runs in. */
 interface NoteTarget {
 	rootDir: string;
 	parentSessionId: string;
@@ -103,23 +99,25 @@ function resolveNoteTarget(manager: AgentManager): NoteTarget {
 	const context = readAgentContext();
 	const rootDir = process.env[SUBAGENT_ROOT_DIR_ENV]?.trim() || manager.rootDir;
 	if (context) return { rootDir, parentSessionId: context.parentSessionId, from: context.agentId };
-	const parentSessionId = manager.registry.parentSessionId;
-	return { rootDir, parentSessionId, from: parentSessionId };
+	return { rootDir, parentSessionId: manager.parentSessionId, from: manager.parentSessionId };
 }
 
 /** Recipients a note may address: the parent session, `all`, and every known agent. */
-async function validNoteRecipients(manager: AgentManager, target: NoteTarget): Promise<Set<string>> {
+function validNoteRecipients(manager: AgentManager, target: NoteTarget): Set<string> {
 	const recipients = new Set<string>([target.parentSessionId, "all"]);
-	if (target.parentSessionId === manager.registry.parentSessionId) {
+	if (target.parentSessionId === manager.parentSessionId) {
 		for (const record of manager.list()) recipients.add(record.agentId);
 		return recipients;
 	}
 	try {
-		const registry = new AgentRegistry(target.rootDir, target.parentSessionId);
-		await registry.load();
-		for (const record of registry.list()) recipients.add(record.agentId);
+		// A worker addressing another parent session's agents reads that
+		// session's shared file directly: latest agent line per agentId.
+		for (const line of latestAgentLines(
+			readSharedLines(sharedFilePath(target.rootDir, target.parentSessionId)),
+		).values())
+			recipients.add(line.agentId);
 	} catch {
-		// Unreadable parent registry: only the session itself and `all` remain addressable.
+		// Unreadable shared file: only the session itself and `all` remain addressable.
 	}
 	return recipients;
 }
@@ -133,13 +131,13 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		name: "agent_start",
 		label: "Agent",
 		description:
-			"Start one or more independent subagents and return pointers to their registry entry and session files. Background mode returns stable agent IDs immediately; completion arrives as a note.",
+			"Start one or more independent subagents and return a pointer to the session's shared file. Background mode returns stable agent IDs immediately; completion arrives as a note in that file.",
 		promptSnippet: "Delegate independent implementation or investigation work to persistent subagents",
 		promptGuidelines: [
 			"When two or more ready tasks are independent and have clear file ownership, claim each Todo first, then launch them in one agent_start batch with mode=background and pass each claim's metadata unchanged.",
 			"Delegate broad read-only investigation, independent verification, or context-heavy work; keep small edits, tightly ordered work, shared-file changes, and decisions requiring frequent coordination in the main session.",
 			"Use built-in worker for implementation, verification, and claimed Todo work. Use built-in explore only for unbound read-only investigation.",
-			"A background completion arrives as a note pointing at the agent's session files; read those files or the registry when you need details. Process completion does not imply Todo completion.",
+			"A background completion arrives as a note in the shared file pointing at the agent's session file; read that file or the shared file when you need details. Process completion does not imply Todo completion.",
 			"Do not start a subagent for a simple answer or a single quick file read.",
 		],
 		parameters: StartParams,
@@ -266,7 +264,7 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		name: "agent_note",
 		label: "Agent Note",
 		description:
-			"Write one note to the shared notes channel: a message to a running agent, to the parent session, or to all agents.",
+			"Write one note line to the session's shared file: a message to a running agent, to the parent session, or to all agents.",
 		parameters: NoteParams,
 		async execute(_toolCallId, params) {
 			try {
@@ -275,13 +273,13 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 				const manager = requireManager(getManager);
 				const target = resolveNoteTarget(manager);
 				const recipient = params.to.trim();
-				const valid = await validNoteRecipients(manager, target);
+				const valid = validNoteRecipients(manager, target);
 				if (!valid.has(recipient)) {
 					throw new Error(
 						`Unknown note recipient: ${recipient}. Valid recipients: ${[...valid].sort().join(", ")}`,
 					);
 				}
-				const note = appendNote(notesFilePath(target.rootDir, target.parentSessionId), {
+				const note = appendNoteLine(sharedFilePath(target.rootDir, target.parentSessionId), {
 					to: recipient,
 					from: target.from,
 					text,

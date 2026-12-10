@@ -13,7 +13,14 @@ import {
 import { EntityList, type EntityListTheme } from "./entity-list.ts";
 import type { AgentManager } from "./manager.ts";
 import { formatAgentRow, formatDuration } from "./render.ts";
-import { findSessionFile, type TranscriptItem, TranscriptReader } from "./transcript-view.ts";
+import {
+	emptySessionStats,
+	findSessionFile,
+	type SessionStats,
+	SessionStatsReader,
+	type TranscriptItem,
+	TranscriptReader,
+} from "./transcript-view.ts";
 import { type AgentDefinition, type AgentRecord, type AgentStatus, isTerminalStatus } from "./types.ts";
 
 const MAX_LIST_VISIBLE = 12;
@@ -163,6 +170,10 @@ export class AgentViewComponent implements Component, Focusable {
 	private readonly done: (result: undefined) => void;
 	private readonly list: EntityList;
 	private readonly transcriptReader = new TranscriptReader();
+	// Aggregates for the header (tools/tokens) come from the same file, but need a
+	// different shape than the transcript items; both cursors are incremental.
+	private readonly statsReader = new SessionStatsReader();
+	private detailStats: SessionStats = emptySessionStats();
 	private readonly markdownTheme: MarkdownTheme;
 	private recordsById = new Map<string, AgentRecord>();
 	private listSignature = "";
@@ -222,6 +233,7 @@ export class AgentViewComponent implements Component, Focusable {
 	dispose(): void {
 		this.stopRefreshTimer();
 		this.transcriptReader.reset();
+		this.statsReader.reset();
 	}
 
 	invalidate(): void {
@@ -331,6 +343,8 @@ export class AgentViewComponent implements Component, Focusable {
 		this.layer = "detail";
 		this.detailItems = [];
 		this.transcriptReader.reset();
+		this.statsReader.reset();
+		this.detailStats = emptySessionStats();
 		this.scrollTop = 0;
 		this.followTail = true;
 		void this.refreshTranscript();
@@ -371,8 +385,10 @@ export class AgentViewComponent implements Component, Focusable {
 				record.childSessionPath ?? (await findSessionFile(record.childSessionDir, record.childSessionId));
 			if (!filePath) return;
 			const items = this.transcriptReader.read(filePath);
+			const stats = this.statsReader.read(filePath);
 			if (this.layer !== "detail" || this.detailAgentId !== agentId) return;
 			this.detailItems = items.slice(-MAX_DETAIL_ITEMS);
+			this.detailStats = stats;
 			this.tui.requestRender();
 		} catch {
 			// Transient read errors keep the last snapshot; the timer retries.
@@ -446,10 +462,9 @@ export class AgentViewComponent implements Component, Focusable {
 			return lines;
 		}
 		const label = record.definition.displayName ?? record.definition.name;
-		const tokens = record.usage.input + record.usage.output;
 		lines.push(
 			truncateToWidth(
-				`${this.theme.fg(statusColor(record.status), `${statusGlyph(record.status)} ${record.status}`)} ${this.theme.fg("accent", label)} ${this.theme.fg("dim", `| ${record.toolCount} tools | ${formatTokens(tokens)} tok | ${formatDuration(record)}`)}`,
+				`${this.theme.fg(statusColor(record.status), `${statusGlyph(record.status)} ${record.status}`)} ${this.theme.fg("accent", label)} ${this.theme.fg("dim", `| ${this.detailStats.toolCount} tools | ${formatTokens(this.detailStats.tokens)} tok | ${formatDuration(record)}`)}`,
 				width,
 			),
 		);

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentViewComponent } from "../src/agent-view.ts";
 import type { AgentManager } from "../src/manager.ts";
-import { type AgentRecord, emptyUsage } from "../src/types.ts";
+import type { AgentRecord } from "../src/types.ts";
 
 const theme = {
 	fg: (_name: string, text: string) => text,
@@ -31,7 +31,6 @@ afterEach(() => {
 function makeRecord(agentId: string, sessionDir: string, status: AgentRecord["status"] = "running"): AgentRecord {
 	const now = new Date().toISOString();
 	return {
-		version: 2,
 		agentId,
 		runId: "run-detail-test",
 		parentSessionId: "parent-detail",
@@ -54,10 +53,6 @@ function makeRecord(agentId: string, sessionDir: string, status: AgentRecord["st
 		updatedAt: now,
 		childSessionId: agentId,
 		childSessionDir: sessionDir,
-		usage: { ...emptyUsage(), input: 1000, output: 500 },
-		toolCount: 3,
-		lastOutput: "",
-		activities: [],
 		notified: false,
 		lifecycleEventId: "event-detail-test",
 	};
@@ -88,15 +83,24 @@ function makeComponent(records: AgentRecord[], rows = 10): AgentViewComponent {
 	});
 }
 
-/** One real-pi session entry (`type: "message"`) for the child session file. */
-function sessionEntry(text: string, timestamp: number): string {
+/** One real-pi assistant session entry for the child session file. */
+function assistantEntry(
+	content: Array<Record<string, unknown>>,
+	usage: { input: number; output: number },
+	timestamp: number,
+): string {
 	return `${JSON.stringify({
 		type: "message",
 		id: `entry-${timestamp}`,
 		parentId: null,
 		timestamp: new Date(timestamp).toISOString(),
-		message: { role: "assistant", content: [{ type: "text", text }], timestamp },
+		message: { role: "assistant", content, usage: { ...usage, totalTokens: usage.input + usage.output }, timestamp },
 	})}\n`;
+}
+
+/** One assistant text entry, the common case in these tests. */
+function textEntry(text: string, timestamp: number): string {
+	return assistantEntry([{ type: "text", text }], { input: 0, output: 0 }, timestamp);
 }
 
 async function openDetail(view: AgentViewComponent, agentId: string): Promise<void> {
@@ -113,13 +117,30 @@ describe("AgentViewComponent detail layer", () => {
 		expect(lines.some((line) => line.includes("Agents"))).toBe(true);
 	});
 
-	it("renders the detail header with live status and usage", async () => {
+	it("renders the detail header with live status and session-file statistics", async () => {
 		const sessionDir = temporaryDirectory();
+		fs.writeFileSync(
+			path.join(sessionDir, "agent-detail-test.jsonl"),
+			assistantEntry(
+				[{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } }],
+				{ input: 500, output: 250 },
+				1000,
+			) +
+				assistantEntry(
+					[
+						{ type: "toolCall", id: "t2", name: "read", arguments: { path: "src/render.ts" } },
+						{ type: "toolCall", id: "t3", name: "grep", arguments: { pattern: "TODO" } },
+					],
+					{ input: 500, output: 250 },
+					2000,
+				),
+		);
 		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
 		await openDetail(view, "agent-detail-test");
 		const joined = view.render(80).join("\n");
 		expect(joined).toContain("running");
 		expect(joined).toContain("Task: do the thing");
+		expect(joined).toContain("3 tools");
 		expect(joined).toContain("1.5k tok");
 	});
 
@@ -128,8 +149,8 @@ describe("AgentViewComponent detail layer", () => {
 		fs.writeFileSync(
 			path.join(sessionDir, "agent-detail-test.jsonl"),
 			`${JSON.stringify({ type: "session", id: "agent-detail-test" })}\n` +
-				sessionEntry("first message", 1000) +
-				sessionEntry("second message", 2000),
+				textEntry("first message", 1000) +
+				textEntry("second message", 2000),
 		);
 		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
 		await openDetail(view, "agent-detail-test");
@@ -142,19 +163,21 @@ describe("AgentViewComponent detail layer", () => {
 		const sessionDir = temporaryDirectory();
 		fs.writeFileSync(
 			path.join(sessionDir, "2026-01-02T03-04-05_agent-detail-test.jsonl"),
-			sessionEntry("from the timestamped file", 1000),
+			textEntry("from the timestamped file", 1000),
 		);
 		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
 		await openDetail(view, "agent-detail-test");
 		expect(view.render(80).join("\n")).toContain("from the timestamped file");
 	});
 
-	it("shows no body while the session file does not exist yet", async () => {
+	it("shows no body and zero statistics while the session file does not exist yet", async () => {
 		const sessionDir = temporaryDirectory();
 		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
 		await openDetail(view, "agent-detail-test");
 		const joined = view.render(80).join("\n");
 		expect(joined).toContain("Task: do the thing");
+		expect(joined).toContain("0 tools");
+		expect(joined).toContain("0 tok");
 		expect(joined).not.toContain("first message");
 	});
 });

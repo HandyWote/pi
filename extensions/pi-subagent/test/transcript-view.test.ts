@@ -3,8 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	emptySessionStats,
 	findSessionFile,
+	findSessionFileSync,
 	isSessionFile,
+	readSessionStats,
+	SessionStatsReader,
+	sessionFileStats,
 	summarizeToolArguments,
 	summarizeToolResult,
 	type TranscriptItem,
@@ -36,6 +41,14 @@ function sessionEntry(message: Record<string, unknown>, timestamp = 1000): strin
 
 function assistantEntry(content: unknown, timestamp = 1000): string {
 	return sessionEntry({ role: "assistant", content, timestamp }, timestamp);
+}
+
+/** Assistant entry with provider usage, as real pi persists it. */
+function usageEntry(content: unknown, usage: { input: number; output: number }, timestamp = 1000): string {
+	return sessionEntry(
+		{ role: "assistant", content, usage: { ...usage, totalTokens: usage.input + usage.output }, timestamp },
+		timestamp,
+	);
 }
 
 /** One provider-stream event, as the manager receives it on the child's stdout. */
@@ -292,5 +305,164 @@ describe("TranscriptReader", () => {
 		const filePath = write(dir, "agent-1.jsonl", assistantEntry("plain string", 4));
 		const items: TranscriptItem[] = new TranscriptReader().read(filePath);
 		expect(items).toEqual([{ kind: "text", text: "plain string", timestamp: 4 }]);
+	});
+});
+
+/** Write a session file into a fresh temp directory and return its path. */
+function sessionFileWith(content: string, name = "agent-1.jsonl"): string {
+	const dir = temporaryDirectory();
+	const filePath = path.join(dir, name);
+	fs.writeFileSync(filePath, content);
+	return filePath;
+}
+
+describe("SessionStatsReader", () => {
+	it("sums assistant usage, counts tool calls, and keeps the latest text", () => {
+		const filePath = sessionFileWith(
+			[
+				`${JSON.stringify({ type: "session", version: 2, id: "agent-1" })}\n`,
+				usageEntry([{ type: "text", text: "Hello there" }], { input: 10, output: 5 }, 1000),
+				usageEntry(
+					[
+						{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } },
+						{ type: "toolCall", id: "t2", name: "read", arguments: { path: "src/render.ts" } },
+					],
+					{ input: 20, output: 7 },
+					2000,
+				),
+				usageEntry([{ type: "text", text: "All done" }], { input: 1, output: 2 }, 3000),
+			].join(""),
+		);
+
+		expect(new SessionStatsReader().read(filePath)).toEqual({
+			tokens: 45,
+			toolCount: 2,
+			lastText: "All done",
+		});
+	});
+
+	it("ignores non-assistant messages, empty text, and malformed lines", () => {
+		const filePath = sessionFileWith(
+			[
+				`${JSON.stringify({ type: "usage", usage: { input: 999, output: 999 } })}\n`,
+				sessionEntry({ role: "user", content: "a prompt", timestamp: 1 }),
+				sessionEntry({ role: "toolResult", content: [{ type: "text", text: "result" }], timestamp: 2 }),
+				"not json\n",
+				usageEntry([{ type: "text", text: "   " }], { input: 4, output: 6 }, 3),
+			].join(""),
+		);
+
+		expect(new SessionStatsReader().read(filePath)).toEqual({ tokens: 10, toolCount: 0, lastText: "" });
+	});
+
+	it("returns empty statistics for a missing file and picks it up when it appears", () => {
+		const dir = temporaryDirectory();
+		const filePath = path.join(dir, "agent-1.jsonl");
+		const reader = new SessionStatsReader();
+		expect(reader.read(filePath)).toEqual(emptySessionStats());
+
+		fs.writeFileSync(filePath, usageEntry([{ type: "text", text: "appeared" }], { input: 3, output: 4 }, 5));
+		expect(reader.read(filePath)).toEqual({ tokens: 7, toolCount: 0, lastText: "appeared" });
+	});
+
+	it("waits for the final newline before counting a line", () => {
+		const dir = temporaryDirectory();
+		const filePath = path.join(dir, "agent-1.jsonl");
+		const reader = new SessionStatsReader();
+		const line = usageEntry([{ type: "text", text: "eventually" }], { input: 8, output: 2 }, 7);
+		const cut = line.length - 10;
+		fs.writeFileSync(filePath, line.slice(0, cut));
+
+		expect(reader.read(filePath)).toEqual(emptySessionStats());
+		fs.appendFileSync(filePath, line.slice(cut));
+		expect(reader.read(filePath)).toEqual({ tokens: 10, toolCount: 0, lastText: "eventually" });
+	});
+
+	it("accumulates across appends without double counting", () => {
+		const filePath = sessionFileWith(usageEntry([{ type: "text", text: "first" }], { input: 10, output: 5 }, 1));
+		const reader = new SessionStatsReader();
+		expect(reader.read(filePath)).toEqual({ tokens: 15, toolCount: 0, lastText: "first" });
+
+		fs.appendFileSync(
+			filePath,
+			usageEntry(
+				[{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } }],
+				{ input: 2, output: 3 },
+				2,
+			),
+		);
+		expect(reader.read(filePath)).toEqual({ tokens: 20, toolCount: 1, lastText: "first" });
+		expect(reader.read(filePath)).toEqual({ tokens: 20, toolCount: 1, lastText: "first" });
+	});
+
+	it("restarts when the file is truncated and keeps files isolated", () => {
+		const dir = temporaryDirectory();
+		const first = path.join(dir, "agent-1.jsonl");
+		const second = path.join(dir, "agent-2.jsonl");
+		fs.writeFileSync(first, usageEntry([{ type: "text", text: "one" }], { input: 10, output: 0 }, 1));
+		fs.writeFileSync(second, usageEntry([{ type: "text", text: "two" }], { input: 20, output: 0 }, 2));
+		const reader = new SessionStatsReader();
+
+		expect(reader.read(first)).toEqual({ tokens: 10, toolCount: 0, lastText: "one" });
+		expect(reader.read(second)).toEqual({ tokens: 20, toolCount: 0, lastText: "two" });
+
+		// A truncate/replace leaves the cursor past the end; the reader restarts instead
+		// of returning a stale snapshot.
+		fs.writeFileSync(second, usageEntry([{ type: "text", text: "n" }], { input: 1, output: 1 }, 3));
+		expect(reader.read(second)).toEqual({ tokens: 2, toolCount: 0, lastText: "n" });
+	});
+});
+
+describe("sessionFileStats", () => {
+	it("serves the same snapshot while the file size is unchanged", () => {
+		const filePath = sessionFileWith(usageEntry([{ type: "text", text: "steady" }], { input: 4, output: 6 }, 1));
+
+		const first = sessionFileStats(filePath, 1_000);
+		expect(first).toEqual({ tokens: 10, toolCount: 0, lastText: "steady" });
+		expect(sessionFileStats(filePath, 1_200)).toBe(first);
+	});
+
+	it("re-reads appended output even inside the throttle window", () => {
+		const filePath = sessionFileWith(usageEntry([{ type: "text", text: "first" }], { input: 4, output: 6 }, 1));
+		expect(sessionFileStats(filePath, 2_000).tokens).toBe(10);
+
+		fs.appendFileSync(filePath, usageEntry([{ type: "text", text: "second" }], { input: 1, output: 0 }, 2));
+		expect(sessionFileStats(filePath, 2_100)).toEqual({ tokens: 11, toolCount: 0, lastText: "second" });
+	});
+
+	it("returns empty statistics without a path or file", () => {
+		expect(sessionFileStats(undefined)).toEqual(emptySessionStats());
+		expect(sessionFileStats(path.join(temporaryDirectory(), "missing.jsonl"))).toEqual(emptySessionStats());
+	});
+});
+
+describe("readSessionStats", () => {
+	it("reads a whole file at call time", () => {
+		const filePath = sessionFileWith(
+			usageEntry([{ type: "text", text: "a" }], { input: 1, output: 1 }, 1) +
+				usageEntry(
+					[{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } }],
+					{
+						input: 2,
+						output: 3,
+					},
+					2,
+				),
+		);
+
+		expect(readSessionStats(filePath)).toEqual({ tokens: 7, toolCount: 1, lastText: "a" });
+	});
+
+	it("reports a missing file as undefined so callers can omit derived lines", () => {
+		expect(readSessionStats(path.join(temporaryDirectory(), "missing.jsonl"))).toBeUndefined();
+	});
+});
+
+describe("findSessionFileSync", () => {
+	it("matches the asynchronous lookup", async () => {
+		const dir = temporaryDirectory();
+		fs.writeFileSync(path.join(dir, "2026-01-02T03-04-05_agent-1.jsonl"), "");
+		expect(findSessionFileSync(dir, "agent-1")).toBe(await findSessionFile(dir, "agent-1"));
+		expect(findSessionFileSync(dir, "agent-2")).toBeUndefined();
 	});
 });

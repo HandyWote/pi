@@ -8,8 +8,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getAssistantTexts, getMessageText, type Harness } from "../../../test/harness.ts";
 import { createPiSubagent } from "../src/index.ts";
 import { AgentManager } from "../src/manager.ts";
-import { appendNote, NOTE_CUSTOM_TYPE, notesFilePath, readNotes } from "../src/notes.ts";
 import type { AgentToolDetails } from "../src/render.ts";
+import {
+	appendNoteLine,
+	latestAgentLines,
+	NOTE_CUSTOM_TYPE,
+	notesFromLines,
+	readSharedLines,
+	SHARED_HELP_TEXT,
+	sharedFilePath,
+} from "../src/shared.ts";
 
 const fakePiPath = fileURLToPath(new URL("fixtures/fake-pi.mjs", import.meta.url));
 const harnesses: Harness[] = [];
@@ -30,8 +38,29 @@ async function waitForTerminal(manager: AgentManager, agentId: string): Promise<
 	throw new Error(`Agent ${agentId} did not finish`);
 }
 
+function sharedLines(stateRoot: string, parentSessionId: string) {
+	return readSharedLines(sharedFilePath(stateRoot, parentSessionId));
+}
+
+/** fake-pi names its session file `<sessionId>.jsonl`, mirroring real pi. */
+function fakeChildSessionFile(record: { childSessionDir: string; childSessionId: string }): string {
+	return path.join(record.childSessionDir, `${record.childSessionId}.jsonl`);
+}
+
+async function waitForChildSessionOutput(manager: AgentManager, agentId: string, expected: string): Promise<void> {
+	for (let attempt = 0; attempt < 500; attempt++) {
+		const record = manager.get(agentId);
+		if (record) {
+			const filePath = fakeChildSessionFile(record);
+			if (fs.existsSync(filePath) && fs.readFileSync(filePath, "utf8").includes(expected)) return;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error(`Agent ${agentId} produced no child session output`);
+}
+
 describe("pi-subagent extension", () => {
-	it("integrates registration, trust, commands, notification, persistence, and reload", async () => {
+	it("integrates registration, trust, commands, notification, and shared-file persistence", async () => {
 		const managers: AgentManager[] = [];
 		let stateRoot = "";
 		const extension = createPiSubagent({
@@ -102,7 +131,7 @@ describe("pi-subagent extension", () => {
 		harness.setResponses([fauxAssistantMessage("notification handled")]);
 		const launched = await startTool.execute("launched", {
 			agent: "worker",
-			task: "complete locally",
+			task: "complete locally delay:60",
 			mode: "background",
 			scope: "project",
 			metadata: { correlation: "opaque" },
@@ -113,11 +142,50 @@ describe("pi-subagent extension", () => {
 		commandAgentId = agentId;
 		const pointer = getMessageText(launched);
 		expect(pointer).toContain(`Agent ${agentId}: queued`);
-		expect(pointer).toContain(`Registry: ${managers[0]!.registry.registryPath}`);
-		expect(pointer).toContain(`Session dir: ${record.childSessionDir}`);
-		expect(pointer).toContain(`Notes: ${notesFilePath(stateRoot, "e2e-parent")}`);
+		expect(pointer).toContain(`Shared: ${managers[0]!.sharedFilePath}`);
+		// A queued agent has no durable session file yet, so the pointer carries no
+		// session-file line.
+		expect(pointer).not.toContain("Session file:");
 		expect(pointer).not.toContain("Inspect output");
+
+		// The shared file starts with the static help line and the session identity,
+		// and the agent's current state is its latest agent line.
+		const preamble = sharedLines(stateRoot, "e2e-parent");
+		expect(preamble[0]).toEqual({ type: "help", text: SHARED_HELP_TEXT });
+		expect(preamble[1]).toMatchObject({ type: "session", parentSessionId: "e2e-parent" });
+		await vi.waitFor(
+			() => {
+				const latest = latestAgentLines(sharedLines(stateRoot, "e2e-parent")).get(agentId);
+				expect(latest?.status).toBe("running");
+			},
+			{ timeout: 5000, interval: 5 },
+		);
 		await waitForTerminal(managers[0]!, agentId);
+		const completedLine = await vi.waitFor(
+			() => {
+				const latest = latestAgentLines(sharedLines(stateRoot, "e2e-parent")).get(agentId);
+				expect(latest?.status).toBe("completed");
+				return latest!;
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+		const childSessionPath = managers[0]!.get(agentId)?.childSessionPath;
+		if (!childSessionPath) throw new Error("Expected durable child session");
+		expect(completedLine.sessionFile).toBe(childSessionPath);
+		// Execution details live in the child session file, not in the shared index.
+		const childSessionText = fs.readFileSync(childSessionPath, "utf8");
+		expect(childSessionText).toContain("started");
+		expect(childSessionText).toContain("Task: complete locally");
+
+		// The background completion note is a line in the shared file pointing at
+		// the child session.
+		const completionNotes = notesFromLines(sharedLines(stateRoot, "e2e-parent")).filter(
+			(note) => note.to === "e2e-parent" && note.from === agentId,
+		);
+		expect(completionNotes).toHaveLength(1);
+		expect(completionNotes[0]?.text).toContain(`Subagent ${agentId} completed`);
+		expect(completionNotes[0]?.text).toContain(`Session file: ${childSessionPath}`);
+
 		for (let attempt = 0; attempt < 200 && notify.mock.calls.length === 0; attempt++)
 			await new Promise((resolve) => setTimeout(resolve, 5));
 		expect(confirm).not.toHaveBeenCalled();
@@ -128,7 +196,7 @@ describe("pi-subagent extension", () => {
 					(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
 				);
 				expect(getMessageText(notification)).toContain(`Subagent ${agentId} completed`);
-				expect(getMessageText(notification)).toContain("Session dir:");
+				expect(getMessageText(notification)).toContain(`Session file: ${childSessionPath}`);
 			},
 			{ timeout: 5000, interval: 10 },
 		);
@@ -176,13 +244,78 @@ describe("pi-subagent extension", () => {
 		const childSession = fs.readFileSync(resumedRecord.childSessionPath, "utf8");
 		expect(childSession).toContain("Task: complete locally");
 		expect(childSession).toContain("Task: continue");
+		expect(notify.mock.calls.filter((call) => String(call[0]).startsWith("worker completed:")).length).toBe(2);
+	});
+
+	it("restores completed agent state from the shared file after a graceful reload", async () => {
+		const managers: AgentManager[] = [];
+		let stateRoot = "";
+		const harness = await createHarness({
+			extensionFactories: [
+				{
+					name: "pi-subagent",
+					factory: createPiSubagent({
+						notificationDebounceMs: 30,
+						createManager: (options) => {
+							const manager = new AgentManager({
+								...options,
+								rootDir: stateRoot,
+								parentSessionId: "e2e-reload-parent",
+								invocation: { command: process.execPath, prefixArgs: [fakePiPath] },
+								killGraceMs: 40,
+							});
+							managers.push(manager);
+							return manager;
+						},
+					}),
+				},
+			],
+		});
+		harnesses.push(harness);
+		stateRoot = path.join(harness.tempDir, "subagent-state");
+		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
+		const userAgentDir = path.join(process.env.PI_CODING_AGENT_DIR, "agents");
+		fs.mkdirSync(userAgentDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(userAgentDir, "worker.md"),
+			"---\nname: worker\ndescription: Reload worker\n---\nDo the delegated work.\n",
+		);
+		// Reload only re-runs the extension factories when the session has UI
+		// bindings, so bind the default context the way a TUI session does.
+		await harness.session.bindExtensions({
+			uiContext: harness.session.extensionRunner.getUIContext(),
+			mode: "tui",
+		});
+		harness.setResponses([fauxAssistantMessage("reload notification handled")]);
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
+		if (!startTool) throw new Error("agent_start was not active");
+		const launched = await startTool.execute("reload", {
+			agent: "worker",
+			task: "complete before reload",
+			mode: "background",
+			scope: "user",
+		});
+		const agentId = (launched.details as AgentToolDetails).records[0]!.agentId;
+		await waitForTerminal(managers[0]!, agentId);
+		// Let the completion note finish its turn before reloading; a reload during
+		// in-flight work works against a stale session behind the extension's back.
+		await vi.waitFor(() => expect(getAssistantTexts(harness)).toContain("reload notification handled"), {
+			timeout: 5000,
+			interval: 10,
+		});
+
+		// The terminal state and the child session reference are durable before reload.
+		const completed = latestAgentLines(sharedLines(stateRoot, "e2e-reload-parent")).get(agentId);
+		expect(completed?.status).toBe("completed");
+		expect(completed?.sessionFile).toBeTruthy();
 
 		await harness.session.reload();
 		expect(managers).toHaveLength(2);
-		// A graceful reload keeps terminal history (and child sessions) so `/agents`
-		// and resume keep working in the same parent session.
+		expect(managers[1]!.sharedFilePath).toBe(managers[0]!.sharedFilePath);
+		// A graceful reload keeps terminal history so `/agents` and resume keep
+		// working in the same parent session.
 		expect(managers[1]!.get(agentId)).toMatchObject({ status: "completed" });
-		expect(notify.mock.calls.filter((call) => String(call[0]).startsWith("worker completed:")).length).toBe(2);
+		expect(managers[1]!.get(agentId)?.childSessionPath).toBe(completed?.sessionFile);
 	});
 
 	it("merges terminal notifications for agents completing within the debounce window", async () => {
@@ -245,7 +378,7 @@ describe("pi-subagent extension", () => {
 			{ timeout: 5000, interval: 10 },
 		);
 		// Three notes, all injected as one merged message.
-		expect(readNotes(notesFilePath(stateRoot, "e2e-parent"))).toHaveLength(3);
+		expect(notesFromLines(sharedLines(stateRoot, "e2e-parent"))).toHaveLength(3);
 		expect(getAssistantTexts(harness)).toContain("merged notification handled");
 
 		harness.appendResponses([fauxAssistantMessage("separated notification handled")]);
@@ -267,7 +400,7 @@ describe("pi-subagent extension", () => {
 			},
 			{ timeout: 5000, interval: 10 },
 		);
-		expect(readNotes(notesFilePath(stateRoot, "e2e-parent"))).toHaveLength(4);
+		expect(notesFromLines(sharedLines(stateRoot, "e2e-parent"))).toHaveLength(4);
 		expect(getAssistantTexts(harness)).toContain("separated notification handled");
 	});
 
@@ -330,8 +463,9 @@ describe("pi-subagent extension", () => {
 			if (foregroundId === undefined) await new Promise((resolve) => setTimeout(resolve, 5));
 		}
 		if (!foregroundId) throw new Error("Foreground agent was not registered");
-		for (let attempt = 0; attempt < 500 && !manager?.get(foregroundId)?.lastOutput; attempt++)
-			await new Promise((resolve) => setTimeout(resolve, 5));
+		// Wait for real child output (persisted in the child session file) before
+		// aborting, so the signal reaches a running process.
+		await waitForChildSessionOutput(manager!, foregroundId, "started");
 		controller.abort();
 		const result = await execution;
 		expect((result.details as AgentToolDetails).records[0]).toMatchObject({
@@ -452,11 +586,11 @@ describe("pi-subagent extension", () => {
 		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
 		harness.setResponses([fauxAssistantMessage("parent note handled")]);
 		await harness.session.bindExtensions({});
-		const filePath = notesFilePath(stateRoot, "e2e-parent");
+		const filePath = sharedFilePath(stateRoot, "e2e-parent");
 
-		appendNote(filePath, { to: "agent-elsewhere", from: "agent-a", text: "private to someone else" });
-		appendNote(filePath, { to: "e2e-parent", from: "agent-a", text: "status update for the main session" });
-		appendNote(filePath, { to: "e2e-parent", from: "e2e-parent", text: "echo of my own note" });
+		appendNoteLine(filePath, { to: "agent-elsewhere", from: "agent-a", text: "private to someone else" });
+		appendNoteLine(filePath, { to: "e2e-parent", from: "agent-a", text: "status update for the main session" });
+		appendNoteLine(filePath, { to: "e2e-parent", from: "e2e-parent", text: "echo of my own note" });
 
 		await vi.waitFor(
 			() => {
@@ -482,10 +616,10 @@ describe("pi-subagent extension", () => {
 		extraRoots.push(path.dirname(rootDir));
 		const parentSessionId = "parent-child-notes";
 		const agentId = "agent-child-notes";
-		const filePath = notesFilePath(rootDir, parentSessionId);
-		appendNote(filePath, { to: agentId, from: parentSessionId, text: "queued while offline" });
-		appendNote(filePath, { to: "agent-other", from: parentSessionId, text: "not for this agent" });
-		appendNote(filePath, { to: agentId, from: agentId, text: "echo from self" });
+		const filePath = sharedFilePath(rootDir, parentSessionId);
+		appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "queued while offline" });
+		appendNoteLine(filePath, { to: "agent-other", from: parentSessionId, text: "not for this agent" });
+		appendNoteLine(filePath, { to: agentId, from: agentId, text: "echo from self" });
 		const previousRoot = process.env.PI_SUBAGENT_ROOT_DIR;
 		const previousContext = process.env.PI_AGENT_CONTEXT;
 		process.env.PI_SUBAGENT_ROOT_DIR = rootDir;
@@ -520,7 +654,7 @@ describe("pi-subagent extension", () => {
 			);
 			expect(getAssistantTexts(harness)).toContain("backlog note handled");
 
-			appendNote(filePath, { to: agentId, from: parentSessionId, text: "live instruction" });
+			appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "live instruction" });
 			await vi.waitFor(
 				() => {
 					const injections = harness.session.messages.filter(

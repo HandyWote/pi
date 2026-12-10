@@ -4,25 +4,27 @@
 
 ### Breaking Changes
 
-- Removed the `agent_output` and `agent_list` tools. `agent_start` and `agent_resume` now return pure pointers (agent ID, status, registry file, session dir, notes file; foreground completion adds the session file path) in both foreground and background modes, with no inlined transcript or result text.
-- Terminal notifications are no longer structured event messages with result summaries and action hints. A terminal agent's completion is a one-line pointer note written by the extension on the agent's behalf and delivered through the notes channel.
+- Replaced the per-session registry and notes files with a single append-only shared JSONL file, `subagents/shared/<parentSessionId>.jsonl`, holding four line types: `help` (a first-line guide for any agent that opens the file), `session` (parent session id, transcript file, and owning process identity), `agent` (one line per state change; an agent's current state is its latest line), and `note` (`{seq, to, from, text, timestamp}` addressed per agent plus `all` and the parent session). There is no lock and no in-place rewrite: writers only append, and readers treat a trailing incomplete line as not-yet-written.
+- Removed the `agent_output` and `agent_list` tools. `agent_start` and `agent_resume` now return pure pointers (agent ID, status, the shared file path; terminal states add the child session file path) in both foreground and background modes, with no inlined transcript or result text.
+- Agent records no longer persist cached execution state (`usage`, `toolCount`, `lastOutput`, `activities`, `version`, `parentSessionFile`). The shared file carries only references; execution details exist in exactly one place, the child session `.jsonl`, which any agent can read with plain file tools. System prompts are never copied into persisted state: recovery reloads them from the definition source (built-in list or the original markdown file).
+- Terminal notifications are no longer structured event messages with result summaries and action hints. A terminal agent's completion is one note line in the shared file, injected into the parent as a steer message with a 3-second debounce; child sessions inject immediately and drain the shared file from the start on launch, which also delivers notes that arrived while the agent was not running (offline mailbox). Delivery is event-driven (`fs.watch` on the directory plus a byte cursor that only advances on complete lines; no mtime polling); a watch error stops delivery and degrades to direct reads.
+- Child sessions now share the parent's session directory, so their transcripts stay in pi's own session store and the shared file only points at them.
 
 ### Added
 
-- Added the notes channel (`notes/<parentSessionId>.jsonl` under the extension state root): append-only JSONL with `{seq, to, from, text, timestamp}`, addressed per agent plus `all` and the parent session. Delivery is event-driven (`fs.watch` plus a byte cursor that only advances on complete lines; no mtime polling). The parent side injects addressed notes as steer messages with a 3-second debounce; child sessions inject immediately and drain the file from the start on launch, which also delivers notes that arrived while the agent was not running (offline mailbox). A watch error stops delivery and degrades to direct reads.
-- Added the `agent_note` tool for writing notes. The sender identity is inferred from the session context (`PI_AGENT_CONTEXT` for children, the parent session ID otherwise) and never caller-supplied; unknown recipients are rejected with the list of valid ones.
-- Added `parentSessionFile` to `AgentRecord` (absolute path of the main session's transcript, validated on load) and `PI_SUBAGENT_ROOT_DIR` in the child environment so children can locate the shared registry and notes files.
-- The `/agents` detail view now reads the child session file directly: `childSessionPath` when known, otherwise a lookup inside the session dir that matches both fixture naming (`<sessionId>.jsonl`) and real pi naming (`<timestamp>_<sessionId>.jsonl`), parsed incrementally so half-written lines are not shown.
+- Added the `agent_note` tool for writing one note line to the shared file. The sender identity is inferred from the session context (`PI_AGENT_CONTEXT` for children, the parent session ID otherwise) and never caller-supplied; unknown recipients are rejected with the list of valid ones. Note `seq` is derived from the file itself so concurrent writers stay monotonic without shared state.
+- `PI_SUBAGENT_ROOT_DIR` in the child environment lets children locate the shared file; the `session` line records the owning pi process (pid plus process start token) so foreign sweeps can fact-check liveness.
+- The agent panel and `/agents` detail view read statistics (tokens, tool count, latest text) directly from child session files with throttled incremental readers, instead of from cached record fields; `childSessionPath` is used when known, otherwise the session dir is scanned for real pi naming (`<timestamp>_<sessionId>.jsonl`), parsed incrementally so half-written lines are not shown.
 
 ### Changed
 
-- The session dir is the durable pointer for a running child: real pi names child session files `<timestamp>_<sessionId>.jsonl`, and the timestamp is not knowable before spawn, so the exact file path is recorded at terminal teardown (`findChildSessionPath`) while the dir is fixed up front.
-- Worker prompts now allow collaboration through notes and reading any agent's session files, and forbid spawning sub-subagents; coordinator guidance says completions arrive as pointer notes and no longer directs `agent_list`/`agent_output` calls.
-- The startup sweep also reclaims the notes file of a swept foreign session.
+- The shared file's preamble is lazy: it appears with the first agent line, never on plain session start, so subagent sessions loading the extension leave no empty stub files behind.
+- The startup sweep works at whole-file granularity: a foreign shared file past the 7-day window whose recorded parent process is dead is fully reclaimed (orphaned queued/running children terminated, prompts and clean worktrees removed, dirty worktrees retained with a notice); a live parent process is never swept no matter how idle. Legacy `registries/`, `notes/`, `sessions/`, and `transcripts/` directories from earlier versions are reclaimed by the same staleness window.
+- Coordinator guidance now says completions arrive as pointer notes in the shared file and directs agents to read the shared file (and sibling session files it references) instead of calling removed tools; workers may collaborate through notes and are forbidden from spawning sub-subagents.
 
 ### Removed
 
-- Removed the in-memory transcript buffer, its registry API (`appendTranscript`/`readTranscript`), terminal notification cards, and the notification dispatcher; the TUI reads child sessions from disk.
+- Removed the registry and notes modules and their on-disk files, the in-memory transcript buffer, its registry API (`appendTranscript`/`readTranscript`), terminal notification cards, and the notification dispatcher; the TUI reads child sessions from disk.
 
 ## [0.4.8] - 2026-09-30
 

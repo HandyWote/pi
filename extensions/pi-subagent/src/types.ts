@@ -31,29 +31,10 @@ export interface AgentDiscoveryResult {
 	projectAgentsDir: string | null;
 }
 
-export interface AgentUsage {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	contextTokens: number;
-	turns: number;
-}
-
-export interface AgentActivity {
-	type: "text" | "tool";
-	text: string;
-	timestamp: number;
-}
-
 export interface AgentRecord {
-	version: 2;
 	agentId: string;
 	runId: string;
 	parentSessionId: string;
-	/** Absolute path of the main session's `.jsonl` transcript, when known. */
-	parentSessionFile?: string;
 	definition: AgentDefinition;
 	task: string;
 	mode: AgentMode;
@@ -75,11 +56,7 @@ export interface AgentRecord {
 	processStartToken?: string;
 	exitCode?: number;
 	model?: string;
-	usage: AgentUsage;
-	toolCount: number;
-	lastOutput: string;
 	error?: string;
-	activities: AgentActivity[];
 	notified: boolean;
 	lifecycleEventId: string;
 }
@@ -152,10 +129,6 @@ export interface StartResult {
 	record: AgentRecord;
 	completion: Promise<AgentRecord>;
 	detachAbort(): void;
-}
-
-export function emptyUsage(): AgentUsage {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 }
 
 export function isTerminalStatus(status: AgentStatus): boolean {

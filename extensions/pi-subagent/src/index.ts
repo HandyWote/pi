@@ -7,8 +7,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { registerAgentsCommand } from "./command.ts";
 import { AgentManager, type AgentManagerOptions, readWorkerModels, SUBAGENT_ROOT_DIR_ENV } from "./manager.ts";
-import { NOTE_CUSTOM_TYPE, type Note, NotesWatcher, notesFilePath } from "./notes.ts";
 import { registerAgentPanel } from "./render.ts";
+import { NOTE_CUSTOM_TYPE, type NoteLine, type SharedLine, SharedWatcher, sharedFilePath } from "./shared.ts";
 import { SUPERVISOR_FD_ENV, startSupervisorWatchdog } from "./supervisor-watchdog.ts";
 import { injectCoordinatorGuidance, registerSwarmCommand } from "./swarm.ts";
 import { registerAgentTools } from "./tools.ts";
@@ -40,10 +40,10 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		let currentContext: ExtensionContext | undefined;
 		let coordinatorGuidanceInjected = false;
 		let stopSupervisorWatchdog: (() => void) | undefined;
-		/** Parent-side notes: watches this session's own notes file and injects addressed notes. */
-		let parentNotesWatcher: NotesWatcher | undefined;
-		/** Child-side notes: watches the parent session's notes file for messages addressed to this agent. */
-		let childNotesWatcher: NotesWatcher | undefined;
+		/** Parent side: watches the session's shared file and injects notes addressed to the parent. */
+		let parentNotesWatcher: SharedWatcher | undefined;
+		/** Child side: drains the parent session's shared file for notes addressed to this agent. */
+		let childNotesWatcher: SharedWatcher | undefined;
 		const parentNoteBatch: string[] = [];
 		let parentNoteTimer: ReturnType<typeof setTimeout> | undefined;
 		const notificationDebounceMs = Math.max(0, options.notificationDebounceMs ?? NOTIFICATION_DEBOUNCE_MS);
@@ -85,8 +85,9 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 					{ customType: NOTE_CUSTOM_TYPE, content: text, display: true },
 					{ triggerTurn: true, deliverAs: "steer" },
 				);
-			} catch {
+			} catch (error: unknown) {
 				// Delivery is advisory; the note stays on disk and can be read directly.
+				console.error(`[pi-subagent] cannot inject note: ${error instanceof Error ? error.message : error}`);
 			}
 		};
 
@@ -113,15 +114,20 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			parentNoteBatch.length = 0;
 		};
 
+		/** Only note lines are injected; help/session/agent lines are read on demand, never delivered. */
+		const noteOf = (line: SharedLine): NoteLine | undefined => (line.type === "note" ? line : undefined);
+
 		const startParentNotes = (rootDir: string, parentSessionId: string) => {
 			parentNotesWatcher?.stop();
-			parentNotesWatcher = new NotesWatcher({
-				filePath: notesFilePath(rootDir, parentSessionId),
+			parentNotesWatcher = new SharedWatcher({
+				filePath: sharedFilePath(rootDir, parentSessionId),
 				// Notes already on disk belong to earlier turns of this session; only
 				// notes appended from now on are injected, so an extension reload does
 				// not replay old messages.
 				startAtEnd: true,
-				consume: (note: Note) => {
+				consume: (line) => {
+					const note = noteOf(line);
+					if (!note) return false;
 					if (note.from === parentSessionId) return false;
 					if (note.to !== parentSessionId && note.to !== "all") return false;
 					parentNoteBatch.push(note.text);
@@ -137,18 +143,21 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		};
 
 		/**
-		 * Child sessions watch the parent session's notes file and drain it from
-		 * the start: notes written while this agent was not running yet are
-		 * delivered on launch (offline mailbox). Injection is immediate here -
-		 * child sessions are short-lived, so debouncing only adds latency.
+		 * Child sessions drain the parent session's shared file from the start:
+		 * notes written while this agent was not running yet are delivered on
+		 * launch (offline mailbox), and only `type:note` lines addressed here
+		 * are injected. Injection is immediate - child sessions are short-lived,
+		 * so debouncing only adds latency.
 		 */
 		const startChildNotes = () => {
 			const rootDir = process.env[SUBAGENT_ROOT_DIR_ENV]?.trim();
 			const context = readAgentContext();
 			if (!rootDir || !context) return;
-			childNotesWatcher = new NotesWatcher({
-				filePath: notesFilePath(rootDir, context.parentSessionId),
-				consume: (note: Note) => {
+			childNotesWatcher = new SharedWatcher({
+				filePath: sharedFilePath(rootDir, context.parentSessionId),
+				consume: (line) => {
+					const note = noteOf(line);
+					if (!note) return false;
 					if (note.from === context.agentId) return false;
 					if (note.to !== context.agentId && note.to !== "all") return false;
 					injectNotes(note.text);
@@ -206,10 +215,15 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			currentContext = ctx;
 			const concurrencyFlag = pi.getFlag("subagent-concurrency");
 			const concurrency = typeof concurrencyFlag === "string" ? Number(concurrencyFlag) : 4;
+			const parentSessionFile = ctx.sessionManager.getSessionFile();
+			// Children share the parent's pi session directory so their transcripts
+			// stay in pi's own session store; the shared file only holds references.
+			const parentSessionDir = ctx.sessionManager.getSessionDir() || undefined;
 			const managerOptions: AgentManagerOptions = {
 				rootDir: path.join(getAgentDir(), "subagents"),
 				parentSessionId: ctx.sessionManager.getSessionId(),
-				parentSessionFile: ctx.sessionManager.getSessionFile(),
+				parentSessionFile,
+				parentSessionDir,
 				defaultCwd: ctx.cwd,
 				concurrency: Number.isFinite(concurrency) ? concurrency : 4,
 				// Spawn-time worker pool validation: a pool reference may only
@@ -236,7 +250,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			}
 			// Notes delivery is independent of manager restoration: a session whose
 			// manager failed can still receive and read notes.
-			const parentSessionId = manager?.registry.parentSessionId ?? ctx.sessionManager.getSessionId();
+			const parentSessionId = manager?.parentSessionId ?? ctx.sessionManager.getSessionId();
 			const rootDir = manager?.rootDir ?? managerOptions.rootDir;
 			startParentNotes(rootDir, parentSessionId);
 			startChildNotes();
@@ -255,7 +269,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		});
 
 		pi.events.on(AGENT_STATUS_REQUEST_CHANNEL, (data) => {
-			if (!manager || !isStatusRequest(data) || data.parentSessionId !== manager.registry.parentSessionId) return;
+			if (!manager || !isStatusRequest(data) || data.parentSessionId !== manager.parentSessionId) return;
 			manager.republishActive();
 		});
 

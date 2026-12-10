@@ -1,12 +1,17 @@
 import type { ExtensionContext, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { type Component, truncateToWidth } from "@earendil-works/pi-tui";
 import type { AgentManager } from "./manager.ts";
+import { findSessionFileSync, type SessionStats, sessionFileStats } from "./transcript-view.ts";
 import type { AgentRecord, AgentStatus } from "./types.ts";
 
 export const AGENT_PANEL_WIDGET_KEY = "pi-subagent-agents";
 
 const PANEL_TASK_LIMIT = 40;
 const AGENT_PANEL_MAX_ROWS = 8;
+/** Maximum width of the collapsed failure hint under a rendered tool result. */
+const MAX_ERROR_HINT = 120;
+/** Minimum wall time between session-file path scans for one child session. */
+const SESSION_PATH_REFRESH_MS = 500;
 
 export interface AgentToolDetails {
 	operation: "start" | "stop" | "resume" | "note";
@@ -40,6 +45,33 @@ function truncateText(value: string, limit: number): string {
 	// as one terminal line do not break the diff-renderer line model.
 	const singleLine = value.replace(/\s*\n\s*/g, " ").trim();
 	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, Math.max(0, limit - 3))}...`;
+}
+
+interface SessionPathEntry {
+	path: string | undefined;
+	resolvedAt: number;
+}
+
+const sessionPathCache = new Map<string, SessionPathEntry>();
+
+/**
+ * Child session file for `record`. Render paths are synchronous and run per
+ * frame, so the mid-run directory scan is cached: the file for a given child
+ * session never changes once it exists.
+ */
+export function resolveSessionPath(record: AgentRecord, now = Date.now()): string | undefined {
+	if (record.childSessionPath) return record.childSessionPath;
+	const key = `${record.childSessionDir}\0${record.childSessionId}`;
+	const cached = sessionPathCache.get(key);
+	if (cached && now - cached.resolvedAt < SESSION_PATH_REFRESH_MS) return cached.path;
+	const found = findSessionFileSync(record.childSessionDir, record.childSessionId);
+	sessionPathCache.set(key, { path: found, resolvedAt: now });
+	return found;
+}
+
+/** Cached statistics for the record's child session file (all zeros until it exists). */
+export function recordSessionStats(record: AgentRecord, now = Date.now()): SessionStats {
+	return sessionFileStats(resolveSessionPath(record, now), now);
 }
 
 function statusGlyph(status: AgentStatus): string {
@@ -84,9 +116,11 @@ export function formatDuration(record: AgentRecord, now = Date.now()): string {
 
 export function formatAgentRow(record: AgentRecord, width: number): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
+	// Statistics come from the child session file; this row is built rarely
+	// (command output), so a synchronous read is fine here.
+	const stats = recordSessionStats(record);
 	const model = record.model ?? record.definition.model ?? "main";
-	const summary = `${label} | ${record.status} | ${record.toolCount} tools | ${formatTokens(tokens)} tokens | ${formatDuration(record)} | model ${model}`;
+	const summary = `${label} | ${record.status} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tokens | ${formatDuration(record)} | model ${model}`;
 	return truncateToWidth(summary, Math.max(1, width));
 }
 
@@ -99,22 +133,26 @@ function statusColor(record: AgentRecord): "success" | "error" | "warning" | "mu
 
 function renderRecord(record: AgentRecord, expanded: boolean, theme: Theme): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
+	const stats = recordSessionStats(record);
 	let text = `${theme.fg(statusColor(record), record.status)} ${theme.fg("accent", label)}`;
 	text += theme.fg(
 		"dim",
-		` | ${record.agentId} | ${record.toolCount} tools | ${formatTokens(tokens)} tokens | ${formatDuration(record)}`,
+		` | ${record.agentId} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tokens | ${formatDuration(record)}`,
 	);
 	if (expanded) {
+		// Execution detail lives in the child transcript (`/agents` detail view), not
+		// here; this card only explains what the agent was asked to do and why it failed.
 		text += `\n${theme.fg("muted", "Task: ")}${record.task}`;
-		for (const activity of record.activities) {
-			const prefix = activity.type === "tool" ? ">" : " ";
-			text += `\n${theme.fg("dim", `${prefix} ${activity.text}`)}`;
-		}
 		if (record.error) text += `\n${theme.fg("error", record.error.trim())}`;
 		if (record.cleanupError) text += `\n${theme.fg("warning", `Worktree retained: ${record.cleanupError}`)}`;
-	} else if (record.activities.length > 0) {
-		text += `\n${theme.fg("dim", record.activities.at(-1)?.text ?? "")}`;
+	} else {
+		// Collapsed stays one line per record, so only the first failure line is
+		// worth adding; everything else needs the expanded card.
+		const error = record.error ? truncateText(record.error.trim(), MAX_ERROR_HINT) : "";
+		const cleanup =
+			record.error || !record.cleanupError ? "" : truncateText(record.cleanupError.trim(), MAX_ERROR_HINT);
+		if (error) text += `\n${theme.fg("error", error)}`;
+		else if (cleanup) text += `\n${theme.fg("warning", cleanup)}`;
 	}
 	return text;
 }
@@ -137,23 +175,22 @@ function comparePanelRecords(a: AgentRecord, b: AgentRecord): number {
 }
 
 /**
- * Live row text for the panel: latest assistant output, else the most recent
- * activity (tool call or text), else the launch task before anything happens.
- * Multi-line text is flattened to a single line for the one-row-per-record
- * line model.
+ * Live row text for the panel: the latest assistant text from the child session
+ * file, else the launch task before the child has said anything. Multi-line text
+ * is flattened to a single line for the one-row-per-record line model.
  */
-function panelRowText(record: AgentRecord): string {
-	const lastOutput = record.lastOutput.trim();
-	if (lastOutput) return truncateText(lastOutput, PANEL_TASK_LIMIT);
-	const lastActivity = record.activities.at(-1);
-	if (lastActivity) return truncateText(lastActivity.text, PANEL_TASK_LIMIT);
+function panelRowText(record: AgentRecord, stats: SessionStats): string {
+	const lastText = stats.lastText.trim();
+	if (lastText) return truncateText(lastText, PANEL_TASK_LIMIT);
 	return truncateText(record.task, PANEL_TASK_LIMIT);
 }
 
 function formatPanelRow(record: AgentRecord, theme: Theme, width: number): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
-	const row = ` ${theme.fg(statusGlyphColor(record.status), statusGlyph(record.status))} ${theme.fg("accent", label)} ${theme.fg("dim", panelRowText(record))} | ${record.toolCount} tools | ${formatTokens(tokens)} tok | ${formatDuration(record)}`;
+	// `recordSessionStats` throttles per session file (~500ms, size-gated), so the
+	// per-frame row build never re-reads a whole file.
+	const stats = recordSessionStats(record);
+	const row = ` ${theme.fg(statusGlyphColor(record.status), statusGlyph(record.status))} ${theme.fg("accent", label)} ${theme.fg("dim", panelRowText(record, stats))} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tok | ${formatDuration(record)}`;
 	return truncateToWidth(row, Math.max(1, width));
 }
 
@@ -229,7 +266,9 @@ export function renderAgentResult(
 	if (details.error) return new BoundedText(theme.fg("error", details.error));
 	if (details.records.length === 0) return new BoundedText(theme.fg("muted", "No agents"));
 	let text = details.records.map((record) => renderRecord(record, options.expanded, theme)).join("\n\n");
-	if (!options.expanded && details.records.some((record) => record.activities.length > 1)) {
+	// Expanding only reveals more for records that failed; successful records look
+	// the same in both states, so the hint would be noise there.
+	if (!options.expanded && details.records.some((record) => record.error || record.cleanupError)) {
 		text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 	}
 	return new BoundedText(text);

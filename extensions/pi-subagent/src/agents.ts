@@ -172,6 +172,27 @@ export function loadAgentPrompt(definition: AgentDefinition): AgentDefinition {
 	return loaded;
 }
 
+/**
+ * Reload the full system prompt for a definition persisted without one. The
+ * shared file deliberately never copies the prompt, so recovery re-reads it
+ * from the definition's source of truth. A deleted or changed source throws
+ * instead of quietly resurrecting stale prompt text.
+ */
+export async function reloadAgentDefinitionPrompt(
+	definition: Pick<AgentDefinition, "name" | "source" | "filePath">,
+): Promise<string> {
+	if (definition.source === "built-in") {
+		const builtIn = getBuiltInAgents().find((agent) => agent.name === definition.name);
+		if (!builtIn) throw new Error(`Built-in agent no longer exists: ${definition.name}`);
+		return builtIn.systemPrompt;
+	}
+	// Both file-backed sources need the full body here: the frontmatter-bounded
+	// read used at discovery time exists to avoid loading unbounded prompts for
+	// agents that may never start, but this reload targets one explicit file.
+	const content = await fs.promises.readFile(definition.filePath, "utf8");
+	return parseAgentDefinition(definition.filePath, definition.source, content, true).systemPrompt;
+}
+
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
 	const builtIn = getBuiltInAgents();
 	const userDir = path.join(getAgentDir(), "agents");

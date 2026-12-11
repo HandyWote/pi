@@ -76,7 +76,7 @@ export type AgentTerminalStatus = Extract<AgentStatus, "completed" | "failed" | 
 
 /**
  * Identity a spawned child pi receives through `PI_AGENT_CONTEXT`. Children use
- * it to address notes and to find their parent's registry.
+ * it to address notes and to find their parent's shared file.
  */
 export interface AgentContext {
 	version: number;

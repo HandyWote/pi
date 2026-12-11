@@ -42,7 +42,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		let stopSupervisorWatchdog: (() => void) | undefined;
 		/** Parent side: watches the session's shared file and injects notes addressed to the parent. */
 		let parentNotesWatcher: SharedWatcher | undefined;
-		/** Child side: drains the parent session's shared file for notes addressed to this agent. */
+		/** Child side: watches the parent session's shared file from the end for notes addressed to this agent. */
 		let childNotesWatcher: SharedWatcher | undefined;
 		const parentNoteBatch: string[] = [];
 		let parentNoteTimer: ReturnType<typeof setTimeout> | undefined;

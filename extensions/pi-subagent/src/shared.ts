@@ -590,7 +590,8 @@ export interface SharedWatcherOptions {
 	consume: (line: SharedLine) => boolean;
 	/**
 	 * Start the cursor after the last complete line instead of at byte zero.
-	 * Used after an extension reload so old lines are not replayed.
+	 * Notes are a live-only channel: reloads never replay old lines, and child
+	 * sessions never replay notes written before their own launch.
 	 */
 	startAtEnd?: boolean;
 	/**

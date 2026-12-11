@@ -1,6 +1,6 @@
 {
 	"name": "@handy_wote/pi-subagent",
-	"version": "1.0.0",
+	"version": "0.0.1",
 	"description": "Persistent foreground and background subagents for pi",
 	"type": "module",
 	"keywords": [

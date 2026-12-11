@@ -35,11 +35,15 @@ jobs:
         with:
           fetch-depth: 0
 
+      # No registry-url on purpose: it makes setup-node write an auth-token
+      # placeholder into ~/.npmrc, and npm then treats the run as token
+      # authenticated instead of using OIDC trusted publishing. Without it the
+      # PUT is authenticated by the workflow's id-token against the trusted
+      # publisher registered on npmjs.com.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
           cache: npm
 
       - name: Install dependencies
@@ -50,17 +54,10 @@ jobs:
           npm install -g npm@11.16.0 --ignore-scripts
           npm --version
 
-      # setup-node's registry-url writes an auth-token placeholder into ~/.npmrc;
-      # npm only sees a real credential when NODE_AUTH_TOKEN is set here. Without
-      # it the PUT is anonymous, and npm answers E404 for existing packages.
       - name: Publish changed extensions
         if: ${{ github.event_name == 'push' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-extensions.mjs --base "$BASE_REF" --head "$HEAD_REF"
 
       - name: Publish selected extensions
         if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-extensions.mjs --extensions "$EXTENSIONS" --head "$HEAD_REF"

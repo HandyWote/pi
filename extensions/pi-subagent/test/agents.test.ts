@@ -8,7 +8,7 @@ import { resolveBuiltInAgentTools } from "../src/built-in-agents.ts";
 const tempRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
-	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("discoverAgents", () => {

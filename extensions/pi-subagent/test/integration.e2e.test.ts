@@ -37,7 +37,7 @@ afterEach(async () => {
 	delete process.env.PI_AGENT_CONTEXT;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 	await new Promise((resolve) => setTimeout(resolve, 100));
-	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 function temporaryRoot(prefix: string): string {

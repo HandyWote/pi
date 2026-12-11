@@ -85,7 +85,7 @@ function noteToolFor(manager: AgentManager): ToolDefinition {
 afterEach(() => {
 	delete process.env.PI_AGENT_CONTEXT;
 	delete process.env.PI_SUBAGENT_ROOT_DIR;
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("agent tools", () => {

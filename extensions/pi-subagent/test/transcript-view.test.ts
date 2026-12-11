@@ -25,7 +25,7 @@ function temporaryDirectory(): string {
 }
 
 afterEach(() => {
-	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 /** One real-pi session entry (`type: "message"`), as written to the child session file. */

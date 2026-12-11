@@ -198,7 +198,7 @@ function processIsAlive(pid: number): boolean {
 
 afterEach(() => {
 	vi.unstubAllEnvs();
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("AgentManager", () => {

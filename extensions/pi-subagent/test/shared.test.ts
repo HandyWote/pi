@@ -77,7 +77,7 @@ function agentLine(agentId: string, status: AgentLine["status"], overrides: Part
 
 afterEach(() => {
 	for (const watcher of watchers.splice(0)) watcher.stop();
-	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 	vi.useRealTimers();
 });
 

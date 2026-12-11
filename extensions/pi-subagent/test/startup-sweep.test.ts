@@ -169,7 +169,7 @@ afterEach(async () => {
 			// Already gone.
 		}
 	}
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("startup sweep", () => {

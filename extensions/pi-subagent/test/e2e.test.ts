@@ -26,7 +26,7 @@ const extraRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
-	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 async function waitForTerminal(manager: AgentManager, agentId: string): Promise<void> {

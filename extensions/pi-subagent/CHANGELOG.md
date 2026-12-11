@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-11
+
 ### Breaking Changes
 
 - Replaced the per-session registry and notes files with a single append-only shared JSONL file, `subagents/shared/<parentSessionId>.jsonl`, holding four line types: `help` (a first-line guide for any agent that opens the file), `session` (parent session id, transcript file, and owning process identity), `agent` (one line per state change; an agent's current state is its latest line), and `note` (`{seq, to, from, text, timestamp}` addressed per agent plus `all` and the parent session). There is no lock and no in-place rewrite: writers only append, and readers treat a trailing incomplete line as not-yet-written.

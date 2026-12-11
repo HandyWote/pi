@@ -170,10 +170,18 @@ async function waitForRunning(manager: AgentManager, agentId: string): Promise<v
 	throw new Error(`Agent ${agentId} did not start running`);
 }
 
-/** Wait until the child has actually written its session file. */
+/**
+ * Wait until the child has durably written its first assistant message. File
+ * existence is not enough: a heavily loaded runner can SIGKILL the child
+ * between its preamble writes and the first message persist, losing the
+ * content this test then asserts survived the stop.
+ */
 async function waitForChildSession(root: string, agentId: string): Promise<void> {
-	for (let attempt = 0; attempt < 200; attempt++) {
-		if (fs.readdirSync(parentSessionDir(root)).some((entry) => entry.endsWith(`${agentId}.jsonl`))) return;
+	for (let attempt = 0; attempt < 400; attempt++) {
+		for (const entry of fs.readdirSync(parentSessionDir(root))) {
+			if (!entry.endsWith(`${agentId}.jsonl`)) continue;
+			if (fs.readFileSync(path.join(parentSessionDir(root), entry), "utf8").includes("started")) return;
+		}
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 	throw new Error(`Agent ${agentId} did not write its child session file`);

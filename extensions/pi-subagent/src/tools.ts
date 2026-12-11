@@ -264,7 +264,9 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		name: "agent_note",
 		label: "Agent Note",
 		description:
-			"Write one note line to the session's shared file: a message to a running agent, to the parent session, or to all agents.",
+			"Write one note line to the session's shared file: a message to another agent, to the parent session, or to all agents. " +
+			"Delivery is live-only: a running agent receives the note during its current turn; a note to a queued, completed, failed, stopped or interrupted agent is not delivered to it - the main session is told instead and decides whether to resume that agent with your message in the resume prompt. " +
+			"Every note stays in the shared file, so an agent that wants missed notes can read the file directly.",
 		parameters: NoteParams,
 		async execute(_toolCallId, params) {
 			try {

@@ -46,6 +46,7 @@ const COORDINATOR_GUIDANCE = `You are coordinating a swarm of subagents for this
 - Continue workers with agent_resume (context reuse) instead of spawning fresh agents for follow-up work.
 - Synthesize findings before delegating follow-up work; do not delegate "based on your findings" follow-ups.
 - Never wait for or poll agent output; completion arrives as a note.
+- A note saying a message is waiting for a queued, completed, failed, stopped or interrupted agent is a dead-letter advisory, not new information to act on directly: decide whether to agent_resume that agent with the sender's message folded into the resume prompt, or ignore it. Never acknowledge or thank the advisory.
 - A todo_update or todo_claim result starting with REJECTED means the operation was rejected - call todo_list, then retry with the current revision. Never treat a rejection as success.
 - Before delivering a final conclusion to the user, call todo_list and confirm all active tasks are completed. Do not report until the list is fully reconciled.`;
 

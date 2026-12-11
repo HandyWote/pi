@@ -31,6 +31,8 @@ export const SHARED_HELP_TEXT = [
 	"The session line records the main session's own transcript path.",
 	'To send a message, append one line: {"type":"note","seq":N,"to":"...","from":"...","text":"...","timestamp":"..."}',
 	"with seq = the largest note seq in this file + 1, to = the recipient's agentId, this file's parent session id, or \"all\".",
+	"Notes are delivered live-only: a running agent receives the note during its current turn; notes to agents that are not running are never replayed at startup - the main session is told instead.",
+	"Missed notes stay in this file, so any agent can read them directly.",
 ].join(" ");
 
 export interface HelpLine {

@@ -42,6 +42,13 @@ function sharedLines(stateRoot: string, parentSessionId: string) {
 	return readSharedLines(sharedFilePath(stateRoot, parentSessionId));
 }
 
+/** All custom messages injected as pi-subagent notes so far. */
+function noteInjections(harness: Harness) {
+	return harness.session.messages.filter(
+		(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
+	);
+}
+
 /** fake-pi names its session file `<sessionId>.jsonl`, mirroring real pi. */
 function fakeChildSessionFile(record: { childSessionDir: string; childSessionId: string }): string {
 	return path.join(record.childSessionDir, `${record.childSessionId}.jsonl`);
@@ -611,13 +618,104 @@ describe("pi-subagent extension", () => {
 		expect(getAssistantTexts(harness)).toContain("parent note handled");
 	});
 
-	it("delivers child notes from the offline backlog and live appends without debouncing", async () => {
+	it("surfaces notes to non-running agents as dead-letter advisories, not as errors or replays", async () => {
+		const managers: AgentManager[] = [];
+		let stateRoot = "";
+		const harness = await createHarness({
+			extensionFactories: [
+				{
+					name: "pi-subagent",
+					factory: createPiSubagent({
+						notificationDebounceMs: 30,
+						createManager: (options) => {
+							const manager = new AgentManager({
+								...options,
+								rootDir: stateRoot,
+								parentSessionId: "e2e-parent",
+								invocation: { command: process.execPath, prefixArgs: [fakePiPath] },
+								killGraceMs: 40,
+							});
+							managers.push(manager);
+							return manager;
+						},
+					}),
+				},
+			],
+		});
+		harnesses.push(harness);
+		stateRoot = path.join(harness.tempDir, "subagent-state");
+		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
+		const projectAgentPath = path.join(harness.tempDir, ".pi", "agents", "worker.md");
+		fs.mkdirSync(path.dirname(projectAgentPath), { recursive: true });
+		fs.writeFileSync(
+			projectAgentPath,
+			"---\nname: worker\ndescription: E2E worker\ntools: read\n---\nDo the delegated work.\n",
+		);
+		harness.setResponses([fauxAssistantMessage("completion handled"), fauxAssistantMessage("dead letter handled")]);
+		await harness.session.bindExtensions({});
+		const filePath = sharedFilePath(stateRoot, "e2e-parent");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
+		if (!startTool) throw new Error("agent_start was not active");
+		const launched = await startTool.execute("launch", {
+			agent: "worker",
+			task: "complete locally delay:600",
+			mode: "background",
+			scope: "project",
+		});
+		const agentId = (launched.details as AgentToolDetails).records[0]!.agentId;
+
+		// While the agent runs, a note to it belongs to the agent's own watcher;
+		// the parent must not be involved.
+		await vi.waitFor(
+			() => {
+				expect(managers[0]!.get(agentId)?.status).toBe("running");
+			},
+			{ timeout: 5000, interval: 5 },
+		);
+		appendNoteLine(filePath, { to: agentId, from: "agent-ghost", text: "note to a running agent" });
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(noteInjections(harness)).toHaveLength(0);
+
+		await waitForTerminal(managers[0]!, agentId);
+		await vi.waitFor(
+			() => {
+				expect(getMessageText(noteInjections(harness)[0]!)).toContain(`Subagent ${agentId} completed`);
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+
+		// Once terminal, the same note from before plus new ones become dead
+		// letters: surfaced to the parent as an advisory, never replayed to the
+		// agent, never an error for the sender.
+		appendNoteLine(filePath, { to: agentId, from: "agent-ghost", text: "please come back" });
+		await vi.waitFor(
+			() => {
+				expect(noteInjections(harness)).toHaveLength(2);
+				const text = getMessageText(noteInjections(harness)[1]!);
+				expect(text).toContain(`is waiting for completed agent ${agentId}`);
+				expect(text).toContain("please come back");
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+		expect(getAssistantTexts(harness)).toContain("completion handled");
+		expect(getAssistantTexts(harness)).toContain("dead letter handled");
+
+		// Unknown recipients stay ignored; they never reach the parent either.
+		appendNoteLine(filePath, { to: "agent-nowhere", from: "agent-ghost", text: "no such agent" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(noteInjections(harness)).toHaveLength(2);
+	});
+
+	it("delivers only live appends to a child; notes from before startup are never replayed", async () => {
 		const rootDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-child-notes-")), "state");
 		extraRoots.push(path.dirname(rootDir));
 		const parentSessionId = "parent-child-notes";
 		const agentId = "agent-child-notes";
 		const filePath = sharedFilePath(rootDir, parentSessionId);
-		appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "queued while offline" });
+		// Notes written while this agent was not running stay in the file: replaying
+		// them at startup once raced the launch prompt and crashed resume with
+		// "Agent is already processing". The parent gets them as dead letters.
+		appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "written while offline" });
 		appendNoteLine(filePath, { to: "agent-other", from: parentSessionId, text: "not for this agent" });
 		appendNoteLine(filePath, { to: agentId, from: agentId, text: "echo from self" });
 		const previousRoot = process.env.PI_SUBAGENT_ROOT_DIR;
@@ -637,41 +735,40 @@ describe("pi-subagent extension", () => {
 			harnesses.push(harness);
 			process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
 			harness.setResponses([
-				fauxAssistantMessage("backlog note handled"),
-				fauxAssistantMessage("live child note handled"),
+				fauxAssistantMessage("first live note handled"),
+				fauxAssistantMessage("second live note handled"),
 			]);
 			await harness.session.bindExtensions({});
 
-			await vi.waitFor(
-				() => {
-					const injections = harness.session.messages.filter(
-						(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
-					);
-					expect(injections).toHaveLength(1);
-					expect(getMessageText(injections[0])).toContain("queued while offline");
-				},
-				{ timeout: 5000, interval: 10 },
-			);
-			expect(getAssistantTexts(harness)).toContain("backlog note handled");
+			// Give the watcher time to prove the backlog never arrives.
+			await new Promise((resolve) => setTimeout(resolve, 250));
+			expect(noteInjections(harness)).toHaveLength(0);
 
 			appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "live instruction" });
 			await vi.waitFor(
 				() => {
-					const injections = harness.session.messages.filter(
-						(message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE,
-					);
-					expect(injections).toHaveLength(2);
-					expect(getMessageText(injections[1])).toContain("live instruction");
+					expect(noteInjections(harness)).toHaveLength(1);
+					expect(getMessageText(noteInjections(harness)[0]!)).toContain("live instruction");
 				},
 				{ timeout: 5000, interval: 10 },
 			);
-			const injected = harness.session.messages
-				.filter((message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE)
-				.map((message) => getMessageText(message))
-				.join("\n");
-			expect(injected).not.toContain("not for this agent");
-			expect(injected).not.toContain("echo from self");
-			expect(getAssistantTexts(harness)).toContain("live child note handled");
+			expect(getAssistantTexts(harness)).toContain("first live note handled");
+
+			// Live lines for other recipients or from self stay filtered.
+			appendNoteLine(filePath, { to: "agent-other", from: parentSessionId, text: "still not for this agent" });
+			appendNoteLine(filePath, { to: agentId, from: agentId, text: "live echo from self" });
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			expect(noteInjections(harness)).toHaveLength(1);
+
+			appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "second live instruction" });
+			await vi.waitFor(
+				() => {
+					expect(noteInjections(harness)).toHaveLength(2);
+					expect(getMessageText(noteInjections(harness)[1]!)).toContain("second live instruction");
+				},
+				{ timeout: 5000, interval: 10 },
+			);
+			expect(getAssistantTexts(harness)).toContain("second live note handled");
 		} finally {
 			if (previousRoot === undefined) delete process.env.PI_SUBAGENT_ROOT_DIR;
 			else process.env.PI_SUBAGENT_ROOT_DIR = previousRoot;

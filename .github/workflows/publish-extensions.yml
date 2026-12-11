@@ -35,15 +35,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      # No registry-url on purpose: it makes setup-node write an auth-token
-      # placeholder into ~/.npmrc, and npm then treats the run as token
-      # authenticated instead of using OIDC trusted publishing. Without it the
-      # PUT is authenticated by the workflow's id-token against the trusted
-      # publisher registered on npmjs.com.
+      # registry-url is required: it makes setup-node write
+      #   //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+      # into ~/.npmrc, which is the only way npm reads NODE_AUTH_TOKEN.
+      # Trusted publishing would avoid the long-lived token entirely, but npm's
+      # token exchange rejects repositories that use GitHub's immutable subject
+      # claims (`repo:owner@id/repo@id:ref:...`), which is mandatory for
+      # repositories created after 2026-07-15 and cannot be switched off. The
+      # registry answers "package not found" and npm falls back to whatever
+      # credential it has (npm/cli#9969). Revisit once that issue is fixed.
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
           cache: npm
 
       - name: Install dependencies
@@ -57,11 +62,11 @@ jobs:
       - name: Publish changed extensions
         if: ${{ github.event_name == 'push' }}
         env:
-          NPM_CONFIG_LOGLEVEL: verbose
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-extensions.mjs --base "$BASE_REF" --head "$HEAD_REF"
 
       - name: Publish selected extensions
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
-          NPM_CONFIG_LOGLEVEL: verbose
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node scripts/publish-extensions.mjs --extensions "$EXTENSIONS" --head "$HEAD_REF"

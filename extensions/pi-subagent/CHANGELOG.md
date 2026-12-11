@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+### Fixed
+
+- Intermittent test failures in CI: temporary directory cleanup now retries instead of aborting the run when a child process is still writing into the directory (`ENOTEMPTY`), and the forced-termination test waits for the child's first message to be durable rather than only for its session file to exist.
+
 ## [1.0.0] - 2026-12-11
 
 ### Breaking Changes

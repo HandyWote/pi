@@ -1,8 +1,10 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentViewComponent } from "../src/agent-view.ts";
 import type { AgentManager } from "../src/manager.ts";
-import { TranscriptBuffer } from "../src/transcript-buffer.ts";
-import { type AgentRecord, emptyUsage } from "../src/types.ts";
+import type { AgentRecord } from "../src/types.ts";
 
 const theme = {
 	fg: (_name: string, text: string) => text,
@@ -14,10 +16,21 @@ const keybindings = {
 	getKeys: (_binding: string) => ["up"],
 } as unknown as ConstructorParameters<typeof AgentViewComponent>[0]["keybindings"];
 
-function makeRecord(agentId: string, status: AgentRecord["status"] = "running"): AgentRecord {
+const tempDirs: string[] = [];
+
+function temporaryDirectory(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-agent-view-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function makeRecord(agentId: string, sessionDir: string, status: AgentRecord["status"] = "running"): AgentRecord {
 	const now = new Date().toISOString();
 	return {
-		version: 2,
 		agentId,
 		runId: "run-detail-test",
 		parentSessionId: "parent-detail",
@@ -39,21 +52,18 @@ function makeRecord(agentId: string, status: AgentRecord["status"] = "running"):
 		startedAt: now,
 		updatedAt: now,
 		childSessionId: agentId,
-		childSessionDir: "/tmp/pi-subagent/sessions/agent-detail-test",
-		usage: { ...emptyUsage(), input: 1000, output: 500 },
-		toolCount: 3,
-		lastOutput: "",
-		activities: [],
+		childSessionDir: sessionDir,
 		notified: false,
 		lifecycleEventId: "event-detail-test",
 	};
 }
 
-function makeComponent(records: AgentRecord[], buffer: TranscriptBuffer, rows = 10): AgentViewComponent {
+function makeComponent(records: AgentRecord[], rows = 10): AgentViewComponent {
 	const manager = {
 		list: () => records,
 		get: (id: string) => records.find((r) => r.agentId === id),
-		registry: { transcripts: buffer },
+		stop: async (id: string) => records.find((r) => r.agentId === id),
+		resume: async () => ({ record: records[0] }),
 	} as unknown as AgentManager;
 	const tui = {
 		terminal: { rows, columns: 80 },
@@ -73,54 +83,101 @@ function makeComponent(records: AgentRecord[], buffer: TranscriptBuffer, rows = 
 	});
 }
 
-function assistantText(text: string): string {
-	return JSON.stringify({
-		type: "message_end",
-		message: { role: "assistant", content: [{ type: "text", text }], timestamp: 1000 },
-	});
+/** One real-pi assistant session entry for the child session file. */
+function assistantEntry(
+	content: Array<Record<string, unknown>>,
+	usage: { input: number; output: number },
+	timestamp: number,
+): string {
+	return `${JSON.stringify({
+		type: "message",
+		id: `entry-${timestamp}`,
+		parentId: null,
+		timestamp: new Date(timestamp).toISOString(),
+		message: { role: "assistant", content, usage: { ...usage, totalTokens: usage.input + usage.output }, timestamp },
+	})}\n`;
+}
+
+/** One assistant text entry, the common case in these tests. */
+function textEntry(text: string, timestamp: number): string {
+	return assistantEntry([{ type: "text", text }], { input: 0, output: 0 }, timestamp);
+}
+
+async function openDetail(view: AgentViewComponent, agentId: string): Promise<void> {
+	// @ts-expect-error tests reach into internals to force the detail layer
+	view.openDetail(agentId);
+	await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
 describe("AgentViewComponent detail layer", () => {
-	let buffer: TranscriptBuffer;
-
-	afterEach(() => {
-		buffer = undefined as unknown as TranscriptBuffer;
-	});
-
 	it("renders the list layer by default", () => {
-		buffer = new TranscriptBuffer();
-		const view = makeComponent([makeRecord("agent-a")], buffer);
+		const sessionDir = temporaryDirectory();
+		const view = makeComponent([makeRecord("agent-a", sessionDir)]);
 		const lines = view.render(80);
 		expect(lines.some((line) => line.includes("Agents"))).toBe(true);
 	});
 
-	it("renders the detail header with live status and usage once opened", async () => {
-		buffer = new TranscriptBuffer();
-		buffer.append("agent-detail-test", assistantText("working on it"));
-		const view = makeComponent([makeRecord("agent-detail-test")], buffer);
-		view.handleInput("\r"); // tui.entity.activate default Enter opens detail? (list activate)
-		// Directly open detail through the public path: activate on selected item.
-		// EntityList double-check: fall back to internal state via handleInput.
-		const lines = view.render(80);
-		// The list layer still renders until the item is activated; with the
-		// stub keybindings manager (no matches), Enter falls through to EntityList.
-		expect(Array.isArray(lines)).toBe(true);
+	it("renders the detail header with live status and session-file statistics", async () => {
+		const sessionDir = temporaryDirectory();
+		fs.writeFileSync(
+			path.join(sessionDir, "agent-detail-test.jsonl"),
+			assistantEntry(
+				[{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } }],
+				{ input: 500, output: 250 },
+				1000,
+			) +
+				assistantEntry(
+					[
+						{ type: "toolCall", id: "t2", name: "read", arguments: { path: "src/render.ts" } },
+						{ type: "toolCall", id: "t3", name: "grep", arguments: { pattern: "TODO" } },
+					],
+					{ input: 500, output: 250 },
+					2000,
+				),
+		);
+		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
+		await openDetail(view, "agent-detail-test");
+		const joined = view.render(80).join("\n");
+		expect(joined).toContain("running");
+		expect(joined).toContain("Task: do the thing");
+		expect(joined).toContain("3 tools");
+		expect(joined).toContain("1.5k tok");
 	});
 
-	it("shows transcript body lines and scrolls within the viewport", async () => {
-		buffer = new TranscriptBuffer();
-		buffer.append("agent-detail-test", assistantText("first message"));
-		buffer.append("agent-detail-test", assistantText("second message"));
-		const view = makeComponent([makeRecord("agent-detail-test")], buffer, 10);
-		// @ts-expect-error test reaches into internals to force the detail layer
-		view.openDetail("agent-detail-test");
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		const lines = view.render(80);
-		const joined = lines.join("\n");
-		expect(joined.includes("Task: do the thing")).toBe(true);
-		expect(joined.includes("running")).toBe(true);
-		// Both markdown-rendered messages are present within a 5-row viewport or
-		// reachable via scroll; at minimum the tail is rendered.
-		expect(joined.includes("first message") || joined.includes("second message")).toBe(true);
+	it("renders session-file body lines from <sessionId>.jsonl", async () => {
+		const sessionDir = temporaryDirectory();
+		fs.writeFileSync(
+			path.join(sessionDir, "agent-detail-test.jsonl"),
+			`${JSON.stringify({ type: "session", id: "agent-detail-test" })}\n` +
+				textEntry("first message", 1000) +
+				textEntry("second message", 2000),
+		);
+		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
+		await openDetail(view, "agent-detail-test");
+		const joined = view.render(80).join("\n");
+		expect(joined).toContain("first message");
+		expect(joined).toContain("second message");
+	});
+
+	it("finds the timestamped session file real pi writes", async () => {
+		const sessionDir = temporaryDirectory();
+		fs.writeFileSync(
+			path.join(sessionDir, "2026-01-02T03-04-05_agent-detail-test.jsonl"),
+			textEntry("from the timestamped file", 1000),
+		);
+		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
+		await openDetail(view, "agent-detail-test");
+		expect(view.render(80).join("\n")).toContain("from the timestamped file");
+	});
+
+	it("shows no body and zero statistics while the session file does not exist yet", async () => {
+		const sessionDir = temporaryDirectory();
+		const view = makeComponent([makeRecord("agent-detail-test", sessionDir)]);
+		await openDetail(view, "agent-detail-test");
+		const joined = view.render(80).join("\n");
+		expect(joined).toContain("Task: do the thing");
+		expect(joined).toContain("0 tools");
+		expect(joined).toContain("0 tok");
+		expect(joined).not.toContain("first message");
 	});
 });

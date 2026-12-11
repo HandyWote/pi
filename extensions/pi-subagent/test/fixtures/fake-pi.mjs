@@ -17,7 +17,21 @@ const priorSession = fs.existsSync(sessionPath) ? fs.readFileSync(sessionPath, "
 if (!priorSession) fs.writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id: sessionId })}\n`);
 fs.appendFileSync(sessionPath, `${JSON.stringify({ type: "task", task })}\n`);
 const readyFile = /ready-file:(\S+)/.exec(task)?.[1];
-const emit = (event) => fs.writeSync(process.stdout.fd, `${JSON.stringify(event)}\n`);
+let entryId = 0;
+// Mirror real pi: messages that reach the session are also persisted as
+// `type: "message"` entries in the child session file.
+const persist = (event) => {
+	if (event.type !== "message_end") return;
+	entryId += 1;
+	fs.appendFileSync(
+		sessionPath,
+		`${JSON.stringify({ type: "message", id: `entry-${entryId}`, parentId: null, timestamp: new Date().toISOString(), message: event.message })}\n`,
+	);
+};
+const emit = (event) => {
+	persist(event);
+	fs.writeSync(process.stdout.fd, `${JSON.stringify(event)}\n`);
+};
 
 if (task.includes("ignore-term")) {
 	process.on("SIGTERM", () => {});

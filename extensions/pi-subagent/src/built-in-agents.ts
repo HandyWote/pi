@@ -1,6 +1,8 @@
 import type { AgentDefinition } from "./types.ts";
 
 const ORCHESTRATION_TOOL_PREFIX = "agent_";
+/** Collaboration is allowed; spawning and coordinating agents is not. */
+const BUILT_IN_SHARED_TOOLS = new Set(["agent_note"]);
 const EXPLORE_TOOL_NAMES = new Set(["read", "grep", "find", "ls"]);
 
 const BUILT_IN_AGENTS: readonly AgentDefinition[] = [
@@ -10,7 +12,8 @@ const BUILT_IN_AGENTS: readonly AgentDefinition[] = [
 		systemPrompt: [
 			"Complete only the delegated task and its acceptance criteria.",
 			"Inspect the relevant code before editing, keep changes scoped, and run focused verification.",
-			"Do not start or coordinate other subagents.",
+			"You may coordinate with other agents through notes and read any agent's session file.",
+			"Never spawn or coordinate subagents.",
 			"If PI_AGENT_CONTEXT binds a Todo task, explicitly mark it completed only after the work and verification succeed.",
 			"On failure or incomplete work, report the blocker and do not claim that the Todo task is complete.",
 			"Return a concise summary of changes, verification, and remaining risks.",
@@ -51,7 +54,9 @@ export function resolveBuiltInAgentTools(
 	const tools =
 		definition.name === "explore"
 			? availableToolNames.filter((name) => EXPLORE_TOOL_NAMES.has(name))
-			: availableToolNames.filter((name) => !name.startsWith(ORCHESTRATION_TOOL_PREFIX));
+			: availableToolNames.filter(
+					(name) => BUILT_IN_SHARED_TOOLS.has(name) || !name.startsWith(ORCHESTRATION_TOOL_PREFIX),
+				);
 	if (tools.length === 0)
 		throw new Error(`Built-in agent ${definition.name} has no compatible tools in the current session`);
 	return { ...definition, tools: [...new Set(tools)] };

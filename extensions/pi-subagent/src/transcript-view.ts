@@ -1,13 +1,16 @@
-import type { TranscriptBuffer, TranscriptWindow } from "./transcript-buffer.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
 
 /**
- * Incremental JSONL transcript parsing for the subagent detail view.
+ * JSONL session-file parsing for the subagent detail view.
  *
- * The manager streams agent events into the registry's `TranscriptBuffer`
- * (one complete JSON event per line). Only `message_end` (assistant and
- * toolResult roles) and `tool_result_end` events carry renderable content;
- * every other line (`stderr`, `stdout`, session header, `agent_settled`,
- * malformed JSON, ...) is ignored as noise.
+ * The detail view reads the child session file directly instead of keeping an
+ * in-memory copy. Real pi writes one entry per line (`type: "message"` with a
+ * `message` field); the manager's stdout stream uses `message_end` /
+ * `tool_result_end` for the same content, and both shapes are accepted here.
+ * Only assistant and toolResult messages carry renderable content; every other
+ * entry (session header, model changes, usage, `agent_settled`, malformed
+ * JSON, ...) is ignored as noise.
  */
 
 /** Maximum visible width of a rendered tool-call summary line. */
@@ -41,14 +44,6 @@ export type TranscriptItem = TranscriptTextItem | TranscriptToolCallItem | Trans
 export interface ToolResultSummary {
 	summary: string;
 	isError: boolean;
-}
-
-/** Cursor of an incremental parse: the newest line sequence already parsed. */
-interface TranscriptCacheEntry {
-	items: TranscriptItem[];
-	fromSeq: number;
-	/** Buffer generation at parse time; a mismatch forces a full re-parse. */
-	generation: number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -135,7 +130,7 @@ export function summarizeToolResult(content: unknown, isError = false): ToolResu
 	return { summary: flatten(firstTextBlock(content), MAX_RESULT_SUMMARY), isError };
 }
 
-function parseMessageEnd(message: unknown): TranscriptItem[] {
+function parseMessage(message: unknown): TranscriptItem[] {
 	if (!isObject(message)) return [];
 	const role = message.role;
 	if (role !== "assistant" && role !== "toolResult") return [];
@@ -182,77 +177,270 @@ function parseToolResultEnd(message: unknown): TranscriptItem[] {
 function parseLine(line: string): TranscriptItem[] {
 	const trimmed = line.trim();
 	if (!trimmed) return [];
-	let event: unknown;
+	let entry: unknown;
 	try {
-		event = JSON.parse(trimmed);
+		entry = JSON.parse(trimmed);
 	} catch {
 		return [];
 	}
-	if (!isObject(event)) return [];
-	if (event.type === "message_end") return parseMessageEnd(event.message);
-	if (event.type === "tool_result_end") return parseToolResultEnd(event.message);
+	if (!isObject(entry)) return [];
+	// Session files persist `type: "message"`; the child's stdout stream uses
+	// `message_end`. Both carry the same `message` payload.
+	if (entry.type === "message" || entry.type === "message_end") return parseMessage(entry.message);
+	if (entry.type === "tool_result_end") return parseToolResultEnd(entry.message);
 	return [];
 }
 
+const SESSION_FILE_SUFFIX = ".jsonl";
+const NEWLINE = 0x0a;
+/** Minimum wall time between cached statistics re-reads for one session file. */
+const STATS_REFRESH_MS = 500;
+
 /**
- * Per-agent incremental transcript cache over the registry's bounded
- * `TranscriptBuffer`. Each `getItems` call parses only the lines appended
- * since the last call (tracked by the buffer's monotonic per-line sequence).
- * When the cursor points at already evicted lines, or the buffer dropped an
- * agent's whole history, the cache restarts from the full remaining buffer so
- * the view stays consistent with what the buffer still holds. Returned item
- * lists are append-only snapshots; callers must not mutate them.
+ * Whether `fileName` is a session file for `sessionId`. Real pi names session
+ * files `<timestamp>_<sessionId>.jsonl`; fixtures use `<sessionId>.jsonl`.
  */
-export class TranscriptCache {
-	private readonly buffer: TranscriptBuffer;
-	private readonly entries = new Map<string, TranscriptCacheEntry>();
-	/** Bumped whenever the buffer drops an agent's entire history. */
-	private generation = 0;
+export function isSessionFile(fileName: string, sessionId: string): boolean {
+	if (!fileName.endsWith(SESSION_FILE_SUFFIX)) return false;
+	const stem = fileName.slice(0, -SESSION_FILE_SUFFIX.length);
+	return stem === sessionId || stem.endsWith(`_${sessionId}`);
+}
 
-	constructor(buffer: TranscriptBuffer) {
-		this.buffer = buffer;
-		buffer.onClear = () => {
-			this.generation += 1;
-		};
+/** Newest session file name for `sessionId` among directory `entries`. */
+function pickSessionFile(entries: readonly string[], sessionId: string): string | undefined {
+	const matches = entries.filter((name) => isSessionFile(name, sessionId)).sort();
+	const exact = `${sessionId}${SESSION_FILE_SUFFIX}`;
+	return matches.includes(exact) ? exact : matches.at(-1);
+}
+
+/**
+ * Locate the child session file inside its session directory: the exact
+ * `<sessionId>.jsonl` when present, otherwise the newest timestamped match.
+ * Missing or unreadable directories yield `undefined`.
+ */
+export async function findSessionFile(sessionDir: string, sessionId: string): Promise<string | undefined> {
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(sessionDir);
+	} catch {
+		return undefined;
+	}
+	const name = pickSessionFile(entries, sessionId);
+	return name === undefined ? undefined : path.join(sessionDir, name);
+}
+
+/**
+ * Synchronous `findSessionFile` for the render path: panel rows are recomputed
+ * on every frame and cannot await a directory read.
+ */
+export function findSessionFileSync(sessionDir: string, sessionId: string): string | undefined {
+	let entries: string[];
+	try {
+		entries = fs.readdirSync(sessionDir);
+	} catch {
+		return undefined;
+	}
+	const name = pickSessionFile(entries, sessionId);
+	return name === undefined ? undefined : path.join(sessionDir, name);
+}
+
+interface CursorRead {
+	lines: string[];
+	/** Set when the previous stream no longer applies (new path or truncated file). */
+	restarted: boolean;
+}
+
+/**
+ * Byte cursor over a growing JSONL file. Each `read` yields only the complete
+ * lines appended since the previous call, so pollers pay for new bytes only.
+ * A partial trailing line stays buffered until its newline arrives.
+ */
+class LineCursor {
+	private filePath: string | undefined;
+	private offset = 0;
+
+	reset(): void {
+		this.filePath = undefined;
+		this.offset = 0;
 	}
 
-	/** Drop all cached entries (e.g. when the parent session state is cleared). */
-	clear(): void {
-		this.entries.clear();
-	}
-
-	clearAgent(agentId: string): void {
-		this.entries.delete(agentId);
-	}
-
-	getItems(agentId: string): TranscriptItem[] {
-		const cached = this.entries.get(agentId);
-		const stale = !cached || cached.generation !== this.generation;
-		let window: TranscriptWindow;
-		if (!stale) {
-			window = this.buffer.getLinesSince(agentId, cached.fromSeq);
-		} else {
-			// First read: take the full remaining buffer. lastSeq 0 means the cache
-			// accepts everything still buffered, mirroring a fresh file read.
-			const tail = this.buffer.read(agentId);
-			window = {
-				lines: tail ? tail.split("\n").filter((line) => line.trim()) : [],
-				lastSeq: this.buffer.getLinesSince(agentId, 0).lastSeq,
-				evicted: false,
-			};
+	read(filePath: string): CursorRead {
+		let restarted = false;
+		if (filePath !== this.filePath) {
+			this.reset();
+			this.filePath = filePath;
+			restarted = true;
 		}
+		let fd: number;
+		try {
+			fd = fs.openSync(filePath, "r");
+		} catch {
+			// The file may not exist yet; the caller retries on the next tick.
+			return { lines: [], restarted };
+		}
+		try {
+			const { size } = fs.fstatSync(fd);
+			// A replace/truncate restarts the stream instead of leaving a stale cursor.
+			if (size < this.offset) {
+				this.offset = 0;
+				restarted = true;
+			}
+			if (size === this.offset) return { lines: [], restarted };
+			const buffer = Buffer.alloc(size - this.offset);
+			const read = fs.readSync(fd, buffer, 0, buffer.length, this.offset);
+			const newline = buffer.subarray(0, read).lastIndexOf(NEWLINE);
+			// Only a partial line so far: keep the cursor and wait for the rest.
+			if (newline < 0) return { lines: [], restarted };
+			const complete = buffer.subarray(0, newline + 1);
+			this.offset += complete.length;
+			return { lines: complete.toString("utf8").split("\n"), restarted };
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+}
+
+/**
+ * Incremental reader over one session file. Each `read` parses only the bytes
+ * appended since the previous call, so the detail view can poll cheaply.
+ * Returned item lists are append-only snapshots; callers must not mutate them.
+ */
+export class TranscriptReader {
+	private cursor = new LineCursor();
+	private items: TranscriptItem[] = [];
+
+	/** Drop the cursor and cached items (e.g. when the detail view closes). */
+	reset(): void {
+		this.cursor.reset();
+		this.items = [];
+	}
+
+	/** Items in `filePath`, including everything read on earlier calls. */
+	read(filePath: string): TranscriptItem[] {
+		const { lines, restarted } = this.cursor.read(filePath);
+		if (restarted) this.items = [];
 		const parsed: TranscriptItem[] = [];
-		for (const line of window.lines) {
+		for (const line of lines) {
 			const found = parseLine(line);
 			if (found.length > 0) parsed.push(...found);
 		}
-		let items: TranscriptItem[];
-		if (!stale && !window.evicted) {
-			items = window.lines.length === 0 ? cached.items : cached.items.concat(parsed);
-		} else {
-			items = parsed;
-		}
-		this.entries.set(agentId, { items, fromSeq: window.lastSeq, generation: this.generation });
-		return items;
+		if (parsed.length > 0) this.items = this.items.concat(parsed);
+		return this.items;
 	}
+}
+
+/** Aggregate numbers the TUI shows for an agent, derived from its session file. */
+export interface SessionStats {
+	/** Sum of `usage.input + usage.output` across assistant messages. */
+	tokens: number;
+	/** Number of `toolCall` content parts across assistant messages. */
+	toolCount: number;
+	/** Text of the most recent non-empty assistant text block. */
+	lastText: string;
+}
+
+export function emptySessionStats(): SessionStats {
+	return { tokens: 0, toolCount: 0, lastText: "" };
+}
+
+/** Fold one session line into `stats`; non-assistant and malformed lines are noise. */
+function addLineStats(stats: SessionStats, line: string): void {
+	const trimmed = line.trim();
+	if (!trimmed) return;
+	let entry: unknown;
+	try {
+		entry = JSON.parse(trimmed);
+	} catch {
+		return;
+	}
+	if (!isObject(entry)) return;
+	if (entry.type !== "message" && entry.type !== "message_end") return;
+	const message = entry.message;
+	if (!isObject(message) || message.role !== "assistant") return;
+	const usage = message.usage;
+	if (isObject(usage)) stats.tokens += (asNumber(usage.input) ?? 0) + (asNumber(usage.output) ?? 0);
+	const content = message.content;
+	if (typeof content === "string") {
+		if (content.trim()) stats.lastText = content;
+		return;
+	}
+	if (!Array.isArray(content)) return;
+	let text = "";
+	for (const part of content) {
+		if (!isObject(part)) continue;
+		if (part.type === "toolCall") stats.toolCount++;
+		else if (part.type === "text") {
+			const value = asString(part.text);
+			if (value?.trim()) text = value;
+		}
+	}
+	if (text) stats.lastText = text;
+}
+
+/**
+ * Incremental statistics over one session file, sharing the `TranscriptReader`
+ * cursor discipline: repeated reads cost only the appended bytes. Snapshots are
+ * copy-on-change, so an unchanged read returns the identical object.
+ */
+export class SessionStatsReader {
+	private cursor = new LineCursor();
+	private stats: SessionStats = emptySessionStats();
+
+	reset(): void {
+		this.cursor.reset();
+		this.stats = emptySessionStats();
+	}
+
+	read(filePath: string): SessionStats {
+		const { lines, restarted } = this.cursor.read(filePath);
+		if (restarted) this.stats = emptySessionStats();
+		if (lines.length === 0) return this.stats;
+		const next: SessionStats = { ...this.stats };
+		for (const line of lines) addLineStats(next, line);
+		this.stats = next;
+		return next;
+	}
+}
+
+interface StatsCacheEntry {
+	reader: SessionStatsReader;
+	stats: SessionStats;
+	size: number;
+	readAt: number;
+}
+
+// The panel re-reads statistics on every frame; one entry per session file keeps
+// that cheap without holding more than the current run's files.
+const statsCache = new Map<string, StatsCacheEntry>();
+
+/**
+ * Statistics for `filePath`, re-read at most every ~500ms and only when the file
+ * size changed. `undefined` means no session file yet, which reads as all-zero
+ * stats for the TUI. Safe to call from the render path.
+ */
+export function sessionFileStats(filePath: string | undefined, now = Date.now()): SessionStats {
+	if (!filePath) return emptySessionStats();
+	let size: number;
+	try {
+		size = fs.statSync(filePath).size;
+	} catch {
+		statsCache.delete(filePath);
+		return emptySessionStats();
+	}
+	const cached = statsCache.get(filePath);
+	if (cached && cached.size === size && now - cached.readAt < STATS_REFRESH_MS) return cached.stats;
+	const reader = cached?.reader ?? new SessionStatsReader();
+	const stats = reader.read(filePath);
+	statsCache.set(filePath, { reader, stats, size, readAt: now });
+	return stats;
+}
+
+/**
+ * One-shot statistics read for callers that need current numbers (the `/agents`
+ * command). `undefined` means the session file does not exist yet, so callers
+ * can omit the derived lines instead of printing zeros.
+ */
+export function readSessionStats(filePath: string): SessionStats | undefined {
+	if (!fs.existsSync(filePath)) return undefined;
+	return new SessionStatsReader().read(filePath);
 }

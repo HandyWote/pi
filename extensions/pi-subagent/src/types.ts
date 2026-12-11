@@ -31,24 +31,7 @@ export interface AgentDiscoveryResult {
 	projectAgentsDir: string | null;
 }
 
-export interface AgentUsage {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	cost: number;
-	contextTokens: number;
-	turns: number;
-}
-
-export interface AgentActivity {
-	type: "text" | "tool";
-	text: string;
-	timestamp: number;
-}
-
 export interface AgentRecord {
-	version: 2;
 	agentId: string;
 	runId: string;
 	parentSessionId: string;
@@ -73,11 +56,7 @@ export interface AgentRecord {
 	processStartToken?: string;
 	exitCode?: number;
 	model?: string;
-	usage: AgentUsage;
-	toolCount: number;
-	lastOutput: string;
 	error?: string;
-	activities: AgentActivity[];
 	notified: boolean;
 	lifecycleEventId: string;
 }
@@ -96,19 +75,44 @@ export interface AgentLifecycleEvent {
 export type AgentTerminalStatus = Extract<AgentStatus, "completed" | "failed" | "stopped" | "interrupted">;
 
 /**
- * Structured payload of a `pi-subagent-notification` message. The model acts on
- * these details directly; no `agent_output` round-trip required.
+ * Identity a spawned child pi receives through `PI_AGENT_CONTEXT`. Children use
+ * it to address notes and to find their parent's shared file.
  */
-export interface AgentTerminalEventDetails {
+export interface AgentContext {
+	version: number;
 	agentId: string;
 	runId: string;
-	definition: string;
-	status: AgentTerminalStatus;
-	task: string;
-	/** lastOutput, truncated to TERMINAL_SUMMARY_LIMIT */
-	result?: string;
-	usage: { input: number; output: number; cost: number; toolCount: number };
-	worktreePath?: string;
+	parentSessionId: string;
+	metadata: Record<string, string>;
+}
+
+/** Parse `PI_AGENT_CONTEXT`; a missing or malformed envelope yields `undefined`. */
+export function readAgentContext(raw = process.env.PI_AGENT_CONTEXT): AgentContext | undefined {
+	if (!raw) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+	const value = parsed as Record<string, unknown>;
+	if (typeof value.agentId !== "string" || !value.agentId) return undefined;
+	if (typeof value.parentSessionId !== "string" || !value.parentSessionId) return undefined;
+	if (typeof value.runId !== "string") return undefined;
+	if (typeof value.version !== "number") return undefined;
+	const metadata = value.metadata;
+	if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) return undefined;
+	for (const entry of Object.values(metadata)) {
+		if (typeof entry !== "string") return undefined;
+	}
+	return {
+		version: value.version,
+		agentId: value.agentId,
+		runId: value.runId,
+		parentSessionId: value.parentSessionId,
+		metadata: metadata as Record<string, string>,
+	};
 }
 
 export interface AgentInvocation {
@@ -125,16 +129,6 @@ export interface StartResult {
 	record: AgentRecord;
 	completion: Promise<AgentRecord>;
 	detachAbort(): void;
-}
-
-export interface AgentOutput {
-	record: AgentRecord;
-	transcript: string;
-	ready: boolean;
-}
-
-export function emptyUsage(): AgentUsage {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 }
 
 export function isTerminalStatus(status: AgentStatus): boolean {

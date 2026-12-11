@@ -16,8 +16,12 @@ import { AGENT_PROTOCOL_CHANNEL, type AgentLifecycleEvent } from "../src/types.t
 const fakePiPath = fileURLToPath(new URL("fixtures/fake-pi.mjs", import.meta.url));
 const harnesses: Harness[] = [];
 const extraRoots: string[] = [];
-const originalAgentContext = process.env.PI_AGENT_CONTEXT;
 const originalCodingAgentDir = process.env.PI_CODING_AGENT_DIR;
+// These tests run as the parent session. An ambient PI_AGENT_CONTEXT (for
+// example when the suite itself runs inside a subagent) would make the Todo
+// runtime treat the parent as a child agent, so start without one; child-
+// identity cases set it explicitly and restore this cleared state.
+delete process.env.PI_AGENT_CONTEXT;
 
 type TodoExtensionAPI = Parameters<typeof piTodo>[0];
 
@@ -28,7 +32,9 @@ interface ClaimDetails {
 
 afterEach(async () => {
 	restoreEnvironment("PI_CODING_AGENT_DIR", originalCodingAgentDir);
-	restoreEnvironment("PI_AGENT_CONTEXT", originalAgentContext);
+	// Leave the process as the parent session; child-identity tests restore to
+	// this same cleared state themselves.
+	delete process.env.PI_AGENT_CONTEXT;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });

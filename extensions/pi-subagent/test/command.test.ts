@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAgentsCommand } from "../src/command.ts";
 import type { AgentManager } from "../src/manager.ts";
-import { type AgentRecord, emptyUsage } from "../src/types.ts";
+import type { AgentRecord } from "../src/types.ts";
 
 type CommandHandler = (args: string, ctx: ExtensionCommandContext) => Promise<void> | void;
 const tempRoots: string[] = [];
@@ -17,7 +17,6 @@ afterEach(() => {
 function projectRecord(root: string): AgentRecord {
 	const now = new Date().toISOString();
 	return {
-		version: 2,
 		agentId: "agent-project",
 		runId: "run-project",
 		parentSessionId: "parent",
@@ -39,18 +38,29 @@ function projectRecord(root: string): AgentRecord {
 		endedAt: now,
 		updatedAt: now,
 		childSessionId: "agent-project",
-		childSessionDir: path.join(root, "sessions", "agent-project"),
-		childSessionPath: path.join(root, "sessions", "agent-project", "session.jsonl"),
-		usage: emptyUsage(),
-		toolCount: 0,
-		lastOutput: "done",
-		activities: [],
+		childSessionDir: path.join(root, "sessions"),
+		childSessionPath: path.join(root, "sessions", "agent-project.jsonl"),
 		notified: true,
 		lifecycleEventId: "event-project",
 	};
 }
 
-function setup(options: { trusted: boolean; hasUI: boolean; approved: boolean }) {
+/** One real-pi assistant session entry for the child session file. */
+function assistantEntry(
+	content: Array<Record<string, unknown>>,
+	usage: { input: number; output: number },
+	timestamp: number,
+): string {
+	return `${JSON.stringify({
+		type: "message",
+		id: `entry-${timestamp}`,
+		parentId: null,
+		timestamp: new Date(timestamp).toISOString(),
+		message: { role: "assistant", content, usage: { ...usage, totalTokens: usage.input + usage.output }, timestamp },
+	})}\n`;
+}
+
+function setup(options: { trusted: boolean; hasUI: boolean; approved: boolean; action?: string }) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagent-command-"));
 	tempRoots.push(root);
 	const definitionPath = path.join(root, ".pi", "agents", "available.md");
@@ -78,7 +88,7 @@ function setup(options: { trusted: boolean; hasUI: boolean; approved: boolean })
 		cwd: root,
 		hasUI: options.hasUI,
 		isProjectTrusted: () => options.trusted,
-		ui: { select: vi.fn(async () => "Resume"), confirm, input, notify },
+		ui: { select: vi.fn(async () => options.action ?? "Resume"), confirm, input, notify },
 	} as unknown as ExtensionCommandContext;
 	return { handler, context, record, resume, confirm, input, notify };
 }
@@ -107,6 +117,48 @@ describe("/agents", () => {
 		expect(setupResult.confirm).not.toHaveBeenCalled();
 		expect(setupResult.input).toHaveBeenCalledOnce();
 		expect(setupResult.resume).toHaveBeenCalledWith(setupResult.record.agentId, "continue", "background");
+	});
+
+	it("inspects an agent with statistics read from its session file", async () => {
+		const setupResult = setup({ trusted: true, hasUI: true, approved: true, action: "Inspect output" });
+		const sessionPath = setupResult.record.childSessionPath;
+		if (!sessionPath) throw new Error("fixture record must record its session path");
+		fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+		fs.writeFileSync(
+			sessionPath,
+			assistantEntry(
+				[{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "npm test" } }],
+				{ input: 1000, output: 200 },
+				1000,
+			) +
+				assistantEntry(
+					[
+						{ type: "toolCall", id: "t2", name: "read", arguments: { path: "src/command.ts" } },
+						{ type: "text", text: "Wired the command to the session file" },
+					],
+					{ input: 200, output: 100 },
+					2000,
+				),
+		);
+
+		await setupResult.handler(setupResult.record.agentId, setupResult.context);
+
+		const message = String(setupResult.notify.mock.calls[0]?.[0]);
+		expect(message).toContain("Tools: 2");
+		expect(message).toContain("Tokens: 1500");
+		expect(message).toContain("Latest:\nWired the command to the session file");
+	});
+
+	it("omits statistics lines when the session file is missing", async () => {
+		const setupResult = setup({ trusted: true, hasUI: true, approved: true, action: "Inspect output" });
+
+		await setupResult.handler(setupResult.record.agentId, setupResult.context);
+
+		const message = String(setupResult.notify.mock.calls[0]?.[0]);
+		expect(message).toContain("Status: completed");
+		expect(message).not.toContain("Tools:");
+		expect(message).not.toContain("Tokens:");
+		expect(message).not.toContain("Latest:");
 	});
 
 	it("includes safely discovered names in unknown-agent errors", async () => {

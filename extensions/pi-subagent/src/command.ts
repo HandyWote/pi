@@ -4,17 +4,24 @@ import { discoverAgents } from "./agents.ts";
 import { approveProjectAgents } from "./approval.ts";
 import type { AgentManager } from "./manager.ts";
 import { formatAgentRow } from "./render.ts";
+import { findSessionFile, readSessionStats } from "./transcript-view.ts";
 import type { AgentRecord } from "./types.ts";
 
-function describe(record: AgentRecord): string {
-	const lines = [
-		`${record.definition.name} > ${record.task}`,
-		`ID: ${record.agentId}`,
-		`Status: ${record.status}`,
-		`Tools: ${record.toolCount}`,
-		`Tokens: ${record.usage.input + record.usage.output}`,
-	];
-	if (record.lastOutput) lines.push(`Latest:\n${record.lastOutput}`);
+/**
+ * Inspection text for one agent. Tools/tokens/latest come from the child session
+ * file at call time, which is the only place execution detail exists now; when
+ * the file is missing those lines are omitted rather than shown as zeros.
+ */
+async function describe(record: AgentRecord): Promise<string> {
+	const lines = [`${record.definition.name} > ${record.task}`, `ID: ${record.agentId}`, `Status: ${record.status}`];
+	const sessionPath =
+		record.childSessionPath ?? (await findSessionFile(record.childSessionDir, record.childSessionId));
+	const stats = sessionPath ? readSessionStats(sessionPath) : undefined;
+	if (stats) {
+		lines.push(`Tools: ${stats.toolCount}`);
+		lines.push(`Tokens: ${stats.tokens}`);
+		if (stats.lastText.trim()) lines.push(`Latest:\n${stats.lastText}`);
+	}
 	if (record.error) lines.push(`Error:\n${record.error.trim()}`);
 	return lines.join("\n");
 }
@@ -26,11 +33,8 @@ async function manageAgent(manager: AgentManager, record: AgentRecord, ctx: Exte
 	actions.push("Close");
 	const action = await ctx.ui.select(`${record.definition.name} > ${record.task}`, actions);
 	if (action === "Inspect output") {
-		const output = await manager.output(record.agentId, false, 0);
-		ctx.ui.notify(
-			`${describe(output.record)}${output.transcript ? `\n\n${output.transcript}` : ""}`,
-			output.record.status === "failed" ? "error" : "info",
-		);
+		const current = manager.get(record.agentId) ?? record;
+		ctx.ui.notify(await describe(current), current.status === "failed" ? "error" : "info");
 	} else if (action === "Stop") {
 		const stopped = await manager.stop(record.agentId);
 		ctx.ui.notify(`${stopped.agentId} stopped`, "info");

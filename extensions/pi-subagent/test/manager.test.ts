@@ -4,9 +4,26 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AgentManager, getWorkerModelsPath, writeWorkerModels } from "../src/manager.ts";
-import { AgentRegistry } from "../src/registry.ts";
-import { type AgentDefinition, type AgentLifecycleEvent, type AgentRecord, emptyUsage } from "../src/types.ts";
+import { AgentManager, buildChildSpawnOptions, getWorkerModelsPath, writeWorkerModels } from "../src/manager.ts";
+import {
+	type AgentLine,
+	appendLine,
+	ensureSharedFile,
+	latestAgentLines,
+	notesFromLines,
+	readSharedLines,
+	type SessionLine,
+	type SharedLine,
+	sharedFilePath,
+} from "../src/shared.ts";
+import { SUPERVISOR_FD_ENV, SUPERVISOR_STDIO_SLOT } from "../src/supervisor-watchdog.ts";
+import {
+	type AgentDefinition,
+	type AgentLifecycleEvent,
+	type AgentRecord,
+	type AgentStatus,
+	readAgentContext,
+} from "../src/types.ts";
 import { WorktreeService } from "../src/worktree.ts";
 
 const fixturePath = fileURLToPath(new URL("fixtures/fake-pi.mjs", import.meta.url));
@@ -29,13 +46,23 @@ function temporaryDirectory(): string {
 	return root;
 }
 
+function stateRoot(root: string): string {
+	return path.join(root, "state");
+}
+
+/** pi session directory the children share with the parent. */
+function parentSessionDir(root: string): string {
+	return path.join(root, "parent-sessions");
+}
+
 function createManager(
 	root: string,
 	overrides: Partial<ConstructorParameters<typeof AgentManager>[0]> = {},
 ): AgentManager {
 	return new AgentManager({
-		rootDir: path.join(root, "state"),
+		rootDir: stateRoot(root),
 		parentSessionId: "parent-1",
+		parentSessionDir: parentSessionDir(root),
 		defaultCwd: root,
 		invocation: { command: process.execPath, prefixArgs: [fixturePath] },
 		killGraceMs: 40,
@@ -43,20 +70,113 @@ function createManager(
 	});
 }
 
-async function waitForStatus(manager: AgentManager, agentId: string, status: AgentRecord["status"]): Promise<void> {
-	for (let attempt = 0; attempt < 100; attempt++) {
-		if (manager.get(agentId)?.status === status) return;
-		await new Promise((resolve) => setTimeout(resolve, 5));
-	}
-	throw new Error(`Agent ${agentId} did not reach ${status}`);
+function sharedFile(root: string, sessionId = "parent-1"): string {
+	return sharedFilePath(stateRoot(root), sessionId);
 }
 
-async function waitForOutput(manager: AgentManager, agentId: string): Promise<void> {
-	for (let attempt = 0; attempt < 600; attempt++) {
-		if (manager.get(agentId)?.lastOutput) return;
+function sharedLines(root: string, sessionId = "parent-1"): SharedLine[] {
+	return readSharedLines(sharedFile(root, sessionId));
+}
+
+function latestAgent(root: string, agentId: string): AgentLine | undefined {
+	return latestAgentLines(sharedLines(root)).get(agentId);
+}
+
+/**
+ * Write the shared file the way a previous process would have left it, so a
+ * fresh manager can be asked what it recovers from it. Seeded agent lines must
+ * name a real built-in agent: recovery reloads the prompt from the definition
+ * source instead of storing it in the file.
+ */
+function seedSharedFile(root: string, lines: AgentLine[], sessionId = "parent-1"): string {
+	const filePath = sharedFile(root, sessionId);
+	ensureSharedFile(filePath, { type: "session", parentSessionId: sessionId });
+	for (const line of lines) appendLine(filePath, line);
+	return filePath;
+}
+
+function storedAgentLine(
+	root: string,
+	agentId: string,
+	status: AgentStatus,
+	overrides: Partial<AgentLine> = {},
+): AgentLine {
+	const now = new Date().toISOString();
+	return {
+		type: "agent",
+		agentId,
+		runId: `run-${agentId}`,
+		task: "seeded task",
+		mode: "background",
+		status,
+		cwd: root,
+		name: "worker",
+		source: "built-in",
+		filePath: "built-in:worker",
+		isolation: "none",
+		sessionDir: parentSessionDir(root),
+		metadata: {},
+		createdAt: now,
+		updatedAt: now,
+		notified: false,
+		lifecycleEventId: `event-${agentId}`,
+		...overrides,
+	};
+}
+
+/** In-memory record for store writes that must not go through a spawn. */
+function storedRecord(root: string, agentId: string, overrides: Partial<AgentRecord> = {}): AgentRecord {
+	const now = new Date().toISOString();
+	return {
+		agentId,
+		runId: `run-${agentId}`,
+		parentSessionId: "parent-1",
+		definition: {
+			name: "worker",
+			description: "Seeded worker",
+			systemPrompt: "Complete the delegated task.",
+			source: "built-in",
+			filePath: "built-in:worker",
+			isolation: "none",
+		},
+		task: "seeded task",
+		mode: "background",
+		status: "completed",
+		cwd: root,
+		isolation: "none",
+		metadata: {},
+		createdAt: now,
+		updatedAt: now,
+		childSessionId: agentId,
+		childSessionDir: parentSessionDir(root),
+		notified: false,
+		lifecycleEventId: `event-${agentId}`,
+		...overrides,
+	};
+}
+
+/** Content of the child session file the record points at. */
+function sessionText(record: AgentRecord): string {
+	if (!record.childSessionPath) throw new Error(`Agent ${record.agentId} has no child session file`);
+	return fs.readFileSync(record.childSessionPath, "utf8");
+}
+
+async function waitForRunning(manager: AgentManager, agentId: string): Promise<void> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		const record = manager.get(agentId);
+		if (record?.status === "running" && record.pid !== undefined) return;
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
-	throw new Error(`Agent ${agentId} did not produce output`);
+	throw new Error(`Agent ${agentId} did not start running`);
+}
+
+/** Wait until the child has actually written its session file. */
+async function waitForChildSession(root: string, agentId: string): Promise<void> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (fs.readdirSync(parentSessionDir(root)).some((entry) => entry.endsWith(`${agentId}.jsonl`))) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error(`Agent ${agentId} did not write its child session file`);
 }
 
 function processIsAlive(pid: number): boolean {
@@ -74,7 +194,7 @@ afterEach(() => {
 });
 
 describe("AgentManager", () => {
-	it("runs a foreground agent with stable lifecycle IDs and opaque child context", async () => {
+	it("runs a foreground agent and appends one agent line per state change", async () => {
 		const root = temporaryDirectory();
 		const events: AgentLifecycleEvent[] = [];
 		const manager = createManager(root, { onLifecycle: (event) => events.push(event) });
@@ -90,30 +210,144 @@ describe("AgentManager", () => {
 		expect(started.record.status).toBe("queued");
 		expect(completed.status).toBe("completed");
 		expect(completed.agentId).toBe(started.record.agentId);
-		expect(completed.toolCount).toBe(1);
-		expect(completed.usage.turns).toBe(2);
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("external/correlation");
+		// Execution details live in the child session file, not in the shared file.
+		expect(sessionText(completed)).toContain("external/correlation");
 		expect(events.map((event) => event.status)).toEqual(["queued", "running", "completed"]);
 		expect(new Set(events.map((event) => event.eventId)).size).toBe(3);
 		expect(new Set(events.map((event) => event.runId))).toEqual(new Set([started.record.runId]));
 		expect(events.every((event) => event.metadata["external/correlation"] === "value")).toBe(true);
+
+		// The shared file opens with help + session, then one agent line per change.
+		const lines = sharedLines(root);
+		expect(lines[0]?.type).toBe("help");
+		expect(lines[1]?.type).toBe("session");
+		const agentLines = lines.filter((line): line is AgentLine => line.type === "agent");
+		expect(agentLines.map((line) => line.status)).toEqual(["queued", "running", "completed"]);
+		expect(agentLines.every((line) => line.agentId === completed.agentId)).toBe(true);
+		// Appends are chronological: updatedAt never goes backwards.
+		expect(agentLines.map((line) => line.updatedAt)).toEqual([...agentLines.map((line) => line.updatedAt)].sort());
+		const latest = latestAgent(root, completed.agentId);
+		expect(latest?.status).toBe("completed");
+		expect(latest?.sessionFile).toBe(completed.childSessionPath);
 	});
 
-	it("publishes live activity updates before terminal completion", async () => {
+	it("keeps the child session inside the parent session directory", async () => {
 		const root = temporaryDirectory();
 		const manager = createManager(root);
 		await manager.initialize();
-		const updates: AgentRecord[] = [];
-		manager.subscribe((event) => {
-			const record = manager.get(event.agentId);
-			if (record) updates.push(record);
-		});
 
-		const started = await manager.start(definition, { task: "delay:80", mode: "foreground" });
+		const started = await manager.start(definition, { task: "inspect", mode: "foreground" });
+		const completed = await started.completion;
+
+		expect(completed.childSessionDir).toBe(parentSessionDir(root));
+		// A child is an ordinary pi session: same id as the agent, file in the
+		// parent's own session directory.
+		expect(completed.childSessionId).toBe(completed.agentId);
+		if (!completed.childSessionPath) throw new Error("Expected a child session path");
+		expect(path.dirname(completed.childSessionPath)).toBe(parentSessionDir(root));
+		expect(fs.existsSync(completed.childSessionPath)).toBe(true);
+	});
+
+	it("falls back to the parent transcript directory when no session directory is given", async () => {
+		const root = temporaryDirectory();
+		const transcriptDir = path.join(root, "pi-sessions");
+		fs.mkdirSync(transcriptDir, { recursive: true });
+		const parentSessionFile = path.join(transcriptDir, "parent.jsonl");
+		const manager = createManager(root, { parentSessionDir: undefined, parentSessionFile });
+		await manager.initialize();
+
+		const started = await manager.start(definition, { task: "inspect", mode: "foreground" });
+		const completed = await started.completion;
+
+		expect(completed.childSessionDir).toBe(transcriptDir);
+		if (!completed.childSessionPath) throw new Error("Expected a child session path");
+		expect(path.dirname(completed.childSessionPath)).toBe(transcriptDir);
+	});
+
+	it("records the parent session file and process on the shared file's session line", async () => {
+		const root = temporaryDirectory();
+		const parentSessionFile = path.join(root, "parent-session.jsonl");
+		const manager = createManager(root, { parentSessionFile });
+		await manager.initialize();
+
+		// The preamble is lazy: it appears with the first agent line, never on
+		// plain initialize, so subagent sessions leave no empty shared file.
+		expect(fs.existsSync(manager.sharedFilePath)).toBe(false);
+		await manager.start(definition, { task: "session line", mode: "foreground" });
+
+		const session = sharedLines(root).find((line): line is SessionLine => line.type === "session");
+
+		expect(session).toMatchObject({ parentSessionId: "parent-1", parentSessionFile });
+		// The owning process identity lets foreign sweeps fact-check liveness.
+		expect(session?.parentProcess?.pid).toBe(process.pid);
+		expect(session?.parentProcess?.processStartToken).toBeTruthy();
+	});
+
+	it("passes the state root to child processes through the environment", async () => {
+		const root = temporaryDirectory();
+		const probePath = path.join(root, "env-probe.mjs");
+		const outputPath = path.join(root, "env-probe.txt");
+		fs.writeFileSync(
+			probePath,
+			[
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(outputPath)}, process.env.PI_SUBAGENT_ROOT_DIR ?? "missing");`,
+				'process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+			].join("\n"),
+		);
+		const manager = createManager(root, { invocation: { command: process.execPath, prefixArgs: [probePath] } });
+		await manager.initialize();
+
+		const started = await manager.start(definition, { task: "env probe", mode: "foreground" });
+		const completed = await started.completion;
+
+		expect(completed.status).toBe("completed");
+		expect(fs.readFileSync(outputPath, "utf8")).toBe(stateRoot(root));
+	});
+
+	it("passes the agent context and the supervisor pipe to child processes", async () => {
+		const root = temporaryDirectory();
+		const probePath = path.join(root, "context-probe.mjs");
+		const outputPath = path.join(root, "context-probe.json");
+		fs.writeFileSync(
+			probePath,
+			[
+				'import * as fs from "node:fs";',
+				`fs.writeFileSync(${JSON.stringify(outputPath)}, JSON.stringify({
+					fd: process.env.PI_SUBAGENT_SUPERVISOR_FD,
+					context: process.env.PI_AGENT_CONTEXT,
+				}));`,
+				'process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");',
+			].join("\n"),
+		);
+		const manager = createManager(root, { invocation: { command: process.execPath, prefixArgs: [probePath] } });
+		await manager.initialize();
+
+		const started = await manager.start(definition, {
+			task: "context probe",
+			mode: "foreground",
+			metadata: { correlation: "opaque" },
+		});
 		await started.completion;
 
-		expect(updates.some((record) => record.status === "running" && record.toolCount > 0)).toBe(true);
-		expect(updates.some((record) => record.status === "running" && record.lastOutput.includes("started"))).toBe(true);
+		const probe = JSON.parse(fs.readFileSync(outputPath, "utf8")) as { fd?: string; context?: string };
+		// The supervisor pipe lives in the fourth stdio slot; the parent keeps the
+		// write end open so the child sees EOF when the parent dies.
+		expect(probe.fd).toBe(String(SUPERVISOR_STDIO_SLOT));
+		expect(SUPERVISOR_FD_ENV).toBe("PI_SUBAGENT_SUPERVISOR_FD");
+		const context = readAgentContext(probe.context);
+		expect(context?.agentId).toBe(started.record.agentId);
+		expect(context?.parentSessionId).toBe("parent-1");
+		expect(context?.metadata).toEqual({ correlation: "opaque" });
+
+		// The spawn options are pure: existing env survives, the fd number is
+		// injected, and stdio carries the extra pipe slot.
+		const spawnOptions = buildChildSpawnOptions({ PATH: "/usr/bin" }, root, SUPERVISOR_STDIO_SLOT);
+		expect(spawnOptions.cwd).toBe(root);
+		expect(spawnOptions.env.PATH).toBe("/usr/bin");
+		expect(spawnOptions.env[SUPERVISOR_FD_ENV]).toBe(String(SUPERVISOR_STDIO_SLOT));
+		expect(spawnOptions.stdio).toHaveLength(SUPERVISOR_STDIO_SLOT + 1);
+		expect(spawnOptions.shell).toBe(false);
 	});
 
 	it("does not persist or launch an already-aborted start", async () => {
@@ -127,6 +361,8 @@ describe("AgentManager", () => {
 			manager.start(definition, { task: "must not run", mode: "foreground", signal: controller.signal }),
 		).rejects.toMatchObject({ name: "AbortError" });
 		expect(manager.list()).toEqual([]);
+		// Nothing was appended: the file still only holds its preamble.
+		expect(sharedLines(root).filter((line) => line.type === "agent")).toEqual([]);
 	});
 
 	it("resolves relative invocation cwd from the parent session cwd", async () => {
@@ -146,26 +382,21 @@ describe("AgentManager", () => {
 		expect(completed.cwd).toBe(nested);
 		// The child process reports its real cwd (macOS resolves the /var symlink
 		// in the temporary directory), so normalize the expectation the same way.
-		expect(manager.registry.readTranscript(completed.agentId)).toContain(`cwd:${fs.realpathSync(nested)}`);
+		expect(sessionText(completed)).toContain(`cwd:${fs.realpathSync(nested)}`);
 	});
 
 	it("uses an environment launcher override for local source execution", async () => {
 		const root = temporaryDirectory();
 		vi.stubEnv("PI_SUBAGENT_COMMAND", process.execPath);
 		vi.stubEnv("PI_SUBAGENT_PREFIX_ARGS", JSON.stringify([fixturePath]));
-		const manager = new AgentManager({
-			rootDir: path.join(root, "state"),
-			parentSessionId: "parent-1",
-			defaultCwd: root,
-			killGraceMs: 40,
-		});
+		const manager = createManager(root);
 		await manager.initialize();
 
 		const started = await manager.start(definition, { task: "source-launcher", mode: "foreground" });
 		const completed = await started.completion;
 
 		expect(completed.status).toBe("completed");
-		expect(completed.lastOutput).toContain("finished Task: source-launcher");
+		expect(sessionText(completed)).toContain("finished Task: source-launcher");
 	});
 
 	it("stops a running agent when its start signal aborts", async () => {
@@ -178,16 +409,19 @@ describe("AgentManager", () => {
 			mode: "foreground",
 			signal: controller.signal,
 		});
-		await waitForOutput(manager, started.record.agentId);
+		await waitForRunning(manager, started.record.agentId);
+		await waitForChildSession(root, started.record.agentId);
 
 		controller.abort();
 		const stopped = await started.completion;
 
 		expect(stopped.status).toBe("stopped");
-		expect(stopped.lastOutput).toContain("started");
+		// Interrupting the agent must not destroy what it already wrote.
+		expect(sessionText(stopped)).toContain("started");
+		expect(latestAgent(root, stopped.agentId)?.status).toBe("stopped");
 	});
 
-	it("limits parallel work, provides blocking output, and notifies background completion once", async () => {
+	it("limits parallel work and notifies background completion once", async () => {
 		const root = temporaryDirectory();
 		let running = 0;
 		let maximumRunning = 0;
@@ -209,18 +443,42 @@ describe("AgentManager", () => {
 				manager.start(definition, { task: `delay:${60 + index}`, mode: "background" }),
 			),
 		);
-		const early = await manager.output(starts[0].record.agentId, false, 0);
-		expect(early.ready).toBe(false);
-		const waited = await manager.output(starts[0].record.agentId, true, 1000);
-		expect(waited.ready).toBe(true);
+		expect(["queued", "running"]).toContain(manager.get(starts[0]?.record.agentId ?? "")?.status);
 		await Promise.all(starts.map((start) => start.completion));
 
 		expect(maximumRunning).toBe(2);
 		expect(notifications).toHaveLength(5);
 		expect(new Set(notifications).size).toBe(5);
+		// One completion note per background agent, seqs in file order.
+		const notes = notesFromLines(sharedLines(root));
+		expect(notes.map((note) => note.from)).toEqual(notifications);
+		expect(notes.map((note) => note.seq)).toEqual([1, 2, 3, 4, 5]);
 	});
 
-	it("stops stubborn agents with forced termination and keeps partial output", async () => {
+	it("leaves one pointer note per background agent and none for foreground agents", async () => {
+		const root = temporaryDirectory();
+		const manager = createManager(root);
+		await manager.initialize();
+
+		const background = await manager.start(definition, { task: "inspect", mode: "background" });
+		const backgroundRecord = await background.completion;
+		const foreground = await manager.start(definition, { task: "inspect", mode: "foreground" });
+		const foregroundRecord = await foreground.completion;
+
+		const notes = notesFromLines(sharedLines(root));
+		expect(notes).toHaveLength(1);
+		const note = notes[0];
+		if (!note) throw new Error("Expected one completion note");
+		expect(note).toMatchObject({ to: "parent-1", from: backgroundRecord.agentId, seq: 1 });
+		expect(note.text).toContain(backgroundRecord.agentId);
+		expect(note.text).toContain("completed");
+		// The note is a pointer: the durable child session, no result text.
+		expect(note.text).toContain(backgroundRecord.childSessionPath ?? "");
+		expect(note.text).not.toContain("finished");
+		expect(notes.some((entry) => entry.from === foregroundRecord.agentId)).toBe(false);
+	});
+
+	it("stops stubborn agents with forced termination and keeps the child session", async () => {
 		const root = temporaryDirectory();
 		const manager = createManager(root);
 		await manager.initialize();
@@ -228,13 +486,13 @@ describe("AgentManager", () => {
 			task: "ignore-term delay:10000",
 			mode: "background",
 		});
-		await waitForStatus(manager, started.record.agentId, "running");
-		await waitForOutput(manager, started.record.agentId);
+		await waitForRunning(manager, started.record.agentId);
+		await waitForChildSession(root, started.record.agentId);
 
 		const stopped = await manager.stop(started.record.agentId);
 
 		expect(stopped.status).toBe("stopped");
-		expect(stopped.lastOutput).toContain("started");
+		expect(sessionText(stopped)).toContain("started");
 		await expect(manager.stop(stopped.agentId)).rejects.toThrow("not running");
 	});
 
@@ -256,12 +514,25 @@ describe("AgentManager", () => {
 		expect(completed.runId).not.toBe(firstRunId);
 		expect(completed.childSessionId).toBe(failed.childSessionId);
 		expect(completed.status).toBe("completed");
-		expect(completed.usage.turns).toBe(3);
-		expect(completed.lastOutput).toContain("finished Task: resumed");
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("prior-context:true");
-		expect(fs.readFileSync(completed.childSessionPath!, "utf8")).toContain("Task: resumed");
+		expect(sessionText(completed)).toContain("prior-context:true");
+		expect(fs.readFileSync(completed.childSessionPath ?? "", "utf8")).toContain("Task: resumed");
 		expect(events.filter((event) => event.status === "running")).toHaveLength(2);
 		expect(new Set(events.map((event) => event.runId))).toEqual(new Set([firstRunId, completed.runId]));
+
+		// History is per run: two running lines, current truth from the last line.
+		const runLines = sharedLines(root).filter(
+			(line): line is AgentLine => line.type === "agent" && line.agentId === failed.agentId,
+		);
+		expect(runLines.filter((line) => line.status === "running").map((line) => line.runId)).toEqual([
+			firstRunId,
+			completed.runId,
+		]);
+		expect(latestAgent(root, failed.agentId)?.status).toBe("completed");
+		expect(latestAgent(root, failed.agentId)?.runId).toBe(completed.runId);
+		// The failed background run left its completion note; the foreground
+		// resume does not add another one.
+		const notes = notesFromLines(sharedLines(root));
+		expect(notes.filter((note) => note.from === failed.agentId)).toHaveLength(1);
 	});
 
 	it("refuses resume when the durable child session is missing", async () => {
@@ -294,6 +565,7 @@ describe("AgentManager", () => {
 		expect(failed.status).toBe("failed");
 		expect(failed.error).toMatch(/ENOENT|not found|spawn/i);
 		expect(events.some((event) => event.status === "completed")).toBe(false);
+		expect(latestAgent(root, failed.agentId)?.status).toBe("failed");
 	});
 
 	it("keeps successful stderr diagnostics out of terminal error state", async () => {
@@ -306,7 +578,6 @@ describe("AgentManager", () => {
 
 		expect(completed.status).toBe("completed");
 		expect(completed.error).toBeUndefined();
-		expect(manager.registry.readTranscript(completed.agentId)).toContain("Created new session");
 	});
 
 	it("completes a settled agent whose process does not exit", async () => {
@@ -322,59 +593,68 @@ describe("AgentManager", () => {
 		const completed = await started.completion;
 
 		expect(completed.status).toBe("completed");
-		expect(completed.lastOutput).toContain("finished");
-		expect(manager.registry.readTranscript(completed.agentId)).toContain('"type":"agent_settled"');
+		expect(sessionText(completed)).toContain("finished Task: settle-hang ignore-term");
 		expect(notifications).toHaveLength(1);
 		expect(manager.getActiveCount()).toBe(0);
+		expect(notesFromLines(sharedLines(root))).toHaveLength(1);
 	});
 
-	it("clears leftover registry state on initialize without restarting orphaned records", async () => {
+	it("keeps terminal records across a reload", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
-		const now = new Date().toISOString();
-		const orphan: AgentRecord = {
-			version: 2,
-			agentId: "agent-orphan",
-			runId: "run-orphan",
-			parentSessionId: "parent-1",
-			definition,
-			task: "old task",
-			mode: "background",
-			status: "running",
-			cwd: root,
-			isolation: "none",
-			metadata: {},
-			createdAt: now,
-			startedAt: now,
-			updatedAt: now,
-			childSessionId: "agent-orphan",
-			childSessionDir: path.join(stateRoot, "sessions", "agent-orphan"),
-			usage: emptyUsage(),
-			toolCount: 0,
-			lastOutput: "",
-			activities: [],
-			notified: false,
-			lifecycleEventId: "event-old",
-		};
-		fs.mkdirSync(orphan.childSessionDir, { recursive: true });
-		const registry = new AgentRegistry(stateRoot, "parent-1");
-		await registry.save(orphan);
+		const sessionDir = parentSessionDir(root);
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const childSessionPath = path.join(sessionDir, "agent-kept.jsonl");
+		fs.writeFileSync(childSessionPath, `${JSON.stringify({ type: "session", id: "agent-kept" })}\n`);
+		const filePath = seedSharedFile(root, [
+			storedAgentLine(root, "agent-kept", "completed", { sessionFile: childSessionPath }),
+		]);
+
+		const manager = createManager(root);
+		await manager.initialize();
+
+		const restored = manager.get("agent-kept");
+		expect(restored?.status).toBe("completed");
+		expect(restored?.childSessionPath).toBe(childSessionPath);
+		// The prompt is reloaded from the built-in definition; the shared file
+		// never holds a second copy of it.
+		expect(restored?.definition.systemPrompt).toContain("Complete only the delegated task");
+		expect(fs.existsSync(filePath)).toBe(true);
+		expect(sharedLines(root).filter((line) => line.type === "agent")).toHaveLength(1);
+	});
+
+	it("clears leftover live state on initialize and keeps the child session", async () => {
+		const root = temporaryDirectory();
+		const sessionDir = parentSessionDir(root);
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const childSessionPath = path.join(sessionDir, "agent-orphan.jsonl");
+		fs.writeFileSync(childSessionPath, `${JSON.stringify({ type: "session", id: "agent-orphan" })}\n`);
+		const orphan = storedAgentLine(root, "agent-orphan", "running", { sessionDir });
+		const filePath = seedSharedFile(root, [orphan]);
+		fs.mkdirSync(path.join(stateRoot(root), "prompts"), { recursive: true });
+		fs.writeFileSync(path.join(stateRoot(root), "prompts", "agent-orphan.md"), "prompt\n");
 		const manager = createManager(root);
 
 		await manager.initialize();
 
+		// A crash leftover is never resumed: it is terminated, then dropped.
 		expect(manager.get(orphan.agentId)).toBeUndefined();
 		expect(manager.list()).toEqual([]);
 		expect(manager.getActiveCount()).toBe(0);
-		expect(fs.existsSync(orphan.childSessionDir)).toBe(false);
-		// Recovery buffers nothing for the orphan: transcripts live in memory only.
-		expect(manager.registry.readTranscript("agent-orphan")).toBe("");
-		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(false);
+		expect(fs.existsSync(filePath)).toBe(false);
+		expect(fs.existsSync(path.join(stateRoot(root), "prompts", "agent-orphan.md"))).toBe(false);
+		// Child session files are ordinary pi sessions; teardown keeps them.
+		expect(fs.existsSync(childSessionPath)).toBe(true);
 	});
 
-	it("terminates a surviving child before recovering a crashed parent registry", async () => {
+	it("terminates a surviving child before recovering a crashed parent session", async () => {
 		const root = temporaryDirectory();
 		const resultPath = path.join(root, "crash-result.json");
+		// The crashed session recorded a user agent; recovery reloads its prompt
+		// from the definition file, so the file must exist and parse.
+		fs.writeFileSync(
+			path.join(root, "worker.md"),
+			["---", "name: worker", "description: Crash recovery worker", "---", "Wait for recovery."].join("\n"),
+		);
 		execFileSync(process.execPath, ["--experimental-strip-types", crashParentPath, root, resultPath, fixturePath], {
 			timeout: 5000,
 		});
@@ -386,11 +666,16 @@ describe("AgentManager", () => {
 
 		expect(manager.get(result.agentId)).toBeUndefined();
 		expect(processIsAlive(result.pid)).toBe(false);
+		expect(fs.existsSync(sharedFile(root))).toBe(false);
 	});
 
 	it("terminates a child spawned before its PID could be persisted", async () => {
 		const root = temporaryDirectory();
 		const resultPath = path.join(root, "launch-crash-result.json");
+		fs.writeFileSync(
+			path.join(root, "worker.md"),
+			["---", "name: worker", "description: Crash recovery worker", "---", "Wait for recovery."].join("\n"),
+		);
 		execFileSync(
 			process.execPath,
 			["--experimental-strip-types", crashParentPath, root, resultPath, fixturePath, "block-probe"],
@@ -400,11 +685,11 @@ describe("AgentManager", () => {
 		expect(processIsAlive(result.pid)).toBe(true);
 
 		try {
-			const persistedBeforeRecovery = JSON.parse(
-				fs.readFileSync(path.join(root, "state", "registries", "parent-1.json"), "utf8"),
-			) as { records: AgentRecord[] };
-			expect(persistedBeforeRecovery.records[0]?.status).toBe("queued");
-			expect(persistedBeforeRecovery.records[0]?.pid).toBeUndefined();
+			// The crashed parent died before the identity was persisted: the only
+			// durable trace is a queued agent line.
+			const queuedLine = latestAgent(root, result.agentId);
+			expect(queuedLine?.status).toBe("queued");
+			expect(queuedLine?.pid).toBeUndefined();
 
 			const manager = createManager(root);
 			await manager.initialize();
@@ -420,50 +705,32 @@ describe("AgentManager", () => {
 
 	it("uses an injected Windows-style identity probe for safe recovery", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
 		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
 		if (child.pid === undefined) throw new Error("Expected child pid");
-		const token = "windows:638895000000000000";
-		const now = new Date().toISOString();
-		const record: AgentRecord = {
-			version: 2,
-			agentId: "agent-windows-recovery",
-			runId: "run-windows-recovery",
-			parentSessionId: "parent-1",
-			definition,
-			task: "recover",
-			mode: "background",
-			status: "running",
-			cwd: root,
-			isolation: "none",
-			metadata: {},
-			createdAt: now,
-			startedAt: now,
-			updatedAt: now,
-			childSessionId: "agent-windows-recovery",
-			childSessionDir: path.join(stateRoot, "sessions", "agent-windows-recovery"),
-			pid: child.pid,
-			processStartToken: token,
-			usage: emptyUsage(),
-			toolCount: 0,
-			lastOutput: "",
-			activities: [],
-			notified: false,
-			lifecycleEventId: "event-windows-recovery",
-		};
-		const registry = new AgentRegistry(stateRoot, "parent-1");
-		await registry.save(record);
-		const unsafeManager = createManager(root, { processIdentityProbe: async () => undefined });
-		await expect(unsafeManager.initialize()).rejects.toThrow("refusing unsafe recovery");
-		expect(unsafeManager.get(record.agentId)?.status).toBe("running");
-		const manager = createManager(root, {
-			processIdentityProbe: async (pid) => (pid === child.pid && child.exitCode === null ? token : undefined),
-		});
+		try {
+			const token = "windows:638895000000000000";
+			seedSharedFile(root, [
+				storedAgentLine(root, "agent-windows-recovery", "running", {
+					pid: child.pid,
+					processStartToken: token,
+				}),
+			]);
+			const unsafeManager = createManager(root, { processIdentityProbe: async () => undefined });
+			await expect(unsafeManager.initialize()).rejects.toThrow("refusing unsafe recovery");
+			expect(unsafeManager.get("agent-windows-recovery")?.status).toBe("running");
+			const manager = createManager(root, {
+				processIdentityProbe: async (pid) => (pid === child.pid && child.exitCode === null ? token : undefined),
+			});
 
-		await manager.initialize();
+			await manager.initialize();
 
-		expect(manager.get(record.agentId)).toBeUndefined();
-		expect(processIsAlive(child.pid)).toBe(false);
+			expect(manager.get("agent-windows-recovery")).toBeUndefined();
+			expect(processIsAlive(child.pid)).toBe(false);
+		} finally {
+			if (processIsAlive(child.pid)) process.kill(child.pid, "SIGKILL");
+			for (let attempt = 0; attempt < 100 && processIsAlive(child.pid); attempt++)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+		}
 	});
 
 	it("propagates parent shutdown to active children", async () => {
@@ -471,51 +738,47 @@ describe("AgentManager", () => {
 		const manager = createManager(root);
 		await manager.initialize();
 		const started = await manager.start(definition, { task: "delay:10000", mode: "foreground" });
-		await waitForStatus(manager, started.record.agentId, "running");
+		await waitForRunning(manager, started.record.agentId);
 
 		await manager.shutdown();
 
 		expect((await started.completion).status).toBe("interrupted");
 	});
 
-	it("removes session state on destroy after children finish", async () => {
+	it("removes session state on destroy and keeps the child session file", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
 		const manager = createManager(root);
 		await manager.initialize();
 		const started = await manager.start(definition, { task: "inspect", mode: "foreground" });
-		await started.completion;
-		// The transcript lives only in the process buffer while the session runs.
-		expect(manager.registry.readTranscript(started.record.agentId)).toContain("finished Task: inspect");
-		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(true);
+		const completed = await started.completion;
+		expect(sessionText(completed)).toContain("finished Task: inspect");
+		expect(fs.existsSync(sharedFile(root))).toBe(true);
 
 		await manager.destroy();
 
-		expect(manager.registry.readTranscript(started.record.agentId)).toBe("");
-		expect(fs.existsSync(started.record.childSessionDir)).toBe(false);
-		expect(fs.existsSync(path.join(stateRoot, "prompts", `${started.record.agentId}.md`))).toBe(false);
-		expect(fs.existsSync(path.join(stateRoot, "registries", "parent-1.json"))).toBe(false);
+		expect(fs.existsSync(sharedFile(root))).toBe(false);
+		expect(fs.existsSync(path.join(stateRoot(root), "prompts", `${started.record.agentId}.md`))).toBe(false);
+		// Child sessions belong to pi's own session store, not to extension state.
+		expect(fs.existsSync(completed.childSessionPath ?? "")).toBe(true);
 		expect(manager.list()).toEqual([]);
 	});
 
 	it("keeps the worker pool snapshot on destroy", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
 		const manager = createManager(root);
 		await manager.initialize();
-		await writeWorkerModels(stateRoot, [{ provider: "provider", id: "model", label: "Model" }]);
-		expect(fs.existsSync(getWorkerModelsPath(stateRoot))).toBe(true);
+		await writeWorkerModels(stateRoot(root), [{ provider: "provider", id: "model", label: "Model" }]);
+		expect(fs.existsSync(getWorkerModelsPath(stateRoot(root)))).toBe(true);
 
 		await manager.destroy();
 
 		// The pool is shared configuration, not session state: it survives shutdown.
-		expect(fs.existsSync(getWorkerModelsPath(stateRoot))).toBe(true);
+		expect(fs.existsSync(getWorkerModelsPath(stateRoot(root)))).toBe(true);
 	});
 
 	it("skips stale worker pool entries and uses the first available one", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
-		await writeWorkerModels(stateRoot, [
+		await writeWorkerModels(stateRoot(root), [
 			{ provider: "gone-provider", id: "gone-model" },
 			{ provider: "live-provider", id: "live-model" },
 		]);
@@ -529,13 +792,13 @@ describe("AgentManager", () => {
 		await started.completion;
 
 		expect(started.record.model).toBe("live-provider/live-model");
+		expect(latestAgent(root, started.record.agentId)?.model).toBe("live-provider/live-model");
 		await manager.destroy();
 	});
 
 	it("falls back to the main-session model when every pool entry is stale", async () => {
 		const root = temporaryDirectory();
-		const stateRoot = path.join(root, "state");
-		await writeWorkerModels(stateRoot, [{ provider: "gone-provider", id: "gone-model" }]);
+		await writeWorkerModels(stateRoot(root), [{ provider: "gone-provider", id: "gone-model" }]);
 		const manager = createManager(root, {
 			availableModels: () => new Set(["live-provider/live-model"]),
 		});
@@ -548,7 +811,7 @@ describe("AgentManager", () => {
 		// No --model argument: the child inherits the main-session model.
 		expect(started.record.model).toBeUndefined();
 		// The stale snapshot is left untouched; /swarm owns pool rewrites.
-		expect(fs.existsSync(getWorkerModelsPath(stateRoot))).toBe(true);
+		expect(fs.existsSync(getWorkerModelsPath(stateRoot(root)))).toBe(true);
 		await manager.destroy();
 	});
 
@@ -602,37 +865,19 @@ describe("AgentManager", () => {
 		});
 		const manager = createManager(root, { defaultCwd: repository });
 		await manager.initialize();
-		const worktrees = new WorktreeService(path.join(root, "state"));
+		const worktrees = new WorktreeService(stateRoot(root));
 		const worktree = await worktrees.create("agent-retained", repository);
 		// An untracked file makes the worktree dirty, so plain cleanup retains it.
 		fs.writeFileSync(path.join(worktree.path, "scratch.txt"), "untracked\n");
 		expect(await worktrees.cleanup(worktree.path, repository)).toBeDefined();
-		const now = new Date().toISOString();
-		await manager.registry.save({
-			version: 2,
-			agentId: "agent-retained",
-			runId: "run-retained",
-			parentSessionId: "parent-1",
-			definition,
-			task: "retained",
-			mode: "background",
-			status: "completed",
-			cwd: repository,
-			isolation: "worktree",
-			metadata: {},
-			createdAt: now,
-			updatedAt: now,
-			childSessionId: "agent-retained",
-			childSessionDir: path.join(root, "state", "sessions", "agent-retained"),
-			worktreePath: worktree.path,
-			worktreeBranch: worktree.branch,
-			usage: emptyUsage(),
-			toolCount: 0,
-			lastOutput: "",
-			activities: [],
-			notified: false,
-			lifecycleEventId: "event-retained",
-		});
+		manager.store.save(
+			storedRecord(root, "agent-retained", {
+				cwd: repository,
+				isolation: "worktree",
+				worktreePath: worktree.path,
+				worktreeBranch: worktree.branch,
+			}),
+		);
 
 		await manager.destroy();
 
@@ -657,31 +902,9 @@ describe("AgentManager", () => {
 		const events: AgentLifecycleEvent[] = [];
 		const manager = createManager(root, { onLifecycle: (event) => events.push(event) });
 		await manager.initialize();
-		const now = new Date().toISOString();
-		const queued: AgentRecord = {
-			version: 2,
-			agentId: "agent-probe",
-			runId: "run-probe",
-			parentSessionId: "parent-1",
-			definition,
-			task: "probe task",
-			mode: "background",
-			status: "queued",
-			cwd: root,
-			isolation: "none",
-			metadata: { correlation: "opaque" },
-			createdAt: now,
-			updatedAt: now,
-			childSessionId: "agent-probe",
-			childSessionDir: path.join(root, "state", "sessions", "agent-probe"),
-			usage: emptyUsage(),
-			toolCount: 0,
-			lastOutput: "",
-			activities: [],
-			notified: false,
-			lifecycleEventId: "event-probe",
-		};
-		await manager.registry.save(queued);
+		const queued = manager.store.save(
+			storedRecord(root, "agent-probe", { status: "queued", metadata: { correlation: "opaque" } }),
+		);
 
 		manager.republishActive();
 
@@ -692,6 +915,8 @@ describe("AgentManager", () => {
 			eventId: queued.lifecycleEventId,
 			metadata: queued.metadata,
 		});
+		// The queued state is durable, not just in memory.
+		expect(latestAgent(root, queued.agentId)?.status).toBe("queued");
 	});
 });
 

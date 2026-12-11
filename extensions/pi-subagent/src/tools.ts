@@ -4,9 +4,18 @@ import { Type } from "typebox";
 import { discoverAgents, loadAgentPrompt } from "./agents.ts";
 import { approveProjectAgents } from "./approval.ts";
 import { resolveBuiltInAgentTools } from "./built-in-agents.ts";
-import type { AgentManager } from "./manager.ts";
+import { type AgentManager, SUBAGENT_ROOT_DIR_ENV } from "./manager.ts";
 import { type AgentToolDetails, BoundedText, renderAgentResult } from "./render.ts";
-import type { AgentDefinition, AgentIsolation, AgentMode, AgentRecord, AgentScope, StartResult } from "./types.ts";
+import { appendNoteLine, latestAgentLines, readSharedLines, sharedFilePath } from "./shared.ts";
+import {
+	type AgentDefinition,
+	type AgentIsolation,
+	type AgentMode,
+	type AgentRecord,
+	type AgentScope,
+	readAgentContext,
+	type StartResult,
+} from "./types.ts";
 
 const AgentScopeSchema = Type.Union([Type.Literal("user"), Type.Literal("project"), Type.Literal("both")]);
 const AgentModeSchema = Type.Union([Type.Literal("foreground"), Type.Literal("background")]);
@@ -30,10 +39,9 @@ const StartParams = Type.Object({
 	metadata: Type.Optional(MetadataSchema),
 });
 const AgentIdParams = Type.Object({ agentId: Type.String() });
-const OutputParams = Type.Object({
-	agentId: Type.String(),
-	block: Type.Optional(Type.Boolean()),
-	timeoutSeconds: Type.Optional(Type.Number({ minimum: 0, maximum: 600 })),
+const NoteParams = Type.Object({
+	to: Type.String(),
+	text: Type.String(),
 });
 const ResumeParams = Type.Object({
 	agentId: Type.String(),
@@ -49,7 +57,7 @@ function textResult(text: string, details: AgentToolDetails, isError = false): T
 
 function requireManager(getManager: () => AgentManager | undefined): AgentManager {
 	const manager = getManager();
-	if (!manager) throw new Error("Subagent registry is unavailable for this session");
+	if (!manager) throw new Error("Subagent manager is unavailable for this session");
 	return manager;
 }
 
@@ -72,20 +80,46 @@ function validateDefinition(pi: ExtensionAPI, ctx: ExtensionContext, definition:
 	if (!modelExists) throw new Error(`Agent ${definition.name} configures unknown model: ${definition.model}`);
 }
 
-function outputText(record: AgentRecord, transcript: string, ready: boolean): string {
-	const lines = [
-		`Agent ${record.agentId}: ${record.status}`,
-		`Type: ${record.definition.name}`,
-		`Task: ${record.task}`,
-	];
-	if (!ready) {
-		lines.push("Result: not_ready");
-		lines.push("Agent is still running. Completion notification will arrive automatically - do not poll.");
-	}
-	if (record.lastOutput) lines.push(`Latest output:\n${record.lastOutput}`);
-	if (record.error) lines.push(`Error:\n${record.error.trim()}`);
-	if (transcript) lines.push(`Transcript:\n${transcript}`);
+function pointerText(record: AgentRecord, manager: AgentManager): string {
+	// The one pointer agents need: the session's shared file. Everything else
+	// (state, notes, session-file references) is a line inside it.
+	const lines = [`Agent ${record.agentId}: ${record.status}`, `Shared: ${manager.sharedFilePath}`];
+	if (record.childSessionPath) lines.push(`Session file: ${record.childSessionPath}`);
 	return lines.join("\n");
+}
+
+/** Sender identity and shared file for the session this tool call runs in. */
+interface NoteTarget {
+	rootDir: string;
+	parentSessionId: string;
+	from: string;
+}
+
+function resolveNoteTarget(manager: AgentManager): NoteTarget {
+	const context = readAgentContext();
+	const rootDir = process.env[SUBAGENT_ROOT_DIR_ENV]?.trim() || manager.rootDir;
+	if (context) return { rootDir, parentSessionId: context.parentSessionId, from: context.agentId };
+	return { rootDir, parentSessionId: manager.parentSessionId, from: manager.parentSessionId };
+}
+
+/** Recipients a note may address: the parent session, `all`, and every known agent. */
+function validNoteRecipients(manager: AgentManager, target: NoteTarget): Set<string> {
+	const recipients = new Set<string>([target.parentSessionId, "all"]);
+	if (target.parentSessionId === manager.parentSessionId) {
+		for (const record of manager.list()) recipients.add(record.agentId);
+		return recipients;
+	}
+	try {
+		// A worker addressing another parent session's agents reads that
+		// session's shared file directly: latest agent line per agentId.
+		for (const line of latestAgentLines(
+			readSharedLines(sharedFilePath(target.rootDir, target.parentSessionId)),
+		).values())
+			recipients.add(line.agentId);
+	} catch {
+		// Unreadable shared file: only the session itself and `all` remain addressable.
+	}
+	return recipients;
 }
 
 function availableAgentNames(definitions: readonly AgentDefinition[]): string {
@@ -96,13 +130,14 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 	pi.registerTool({
 		name: "agent_start",
 		label: "Agent",
-		description: "Start one or more independent subagents. Background mode returns stable agent IDs immediately.",
+		description:
+			"Start one or more independent subagents and return a pointer to the session's shared file. Background mode returns stable agent IDs immediately; completion arrives as a note in that file.",
 		promptSnippet: "Delegate independent implementation or investigation work to persistent subagents",
 		promptGuidelines: [
 			"When two or more ready tasks are independent and have clear file ownership, claim each Todo first, then launch them in one agent_start batch with mode=background and pass each claim's metadata unchanged.",
 			"Delegate broad read-only investigation, independent verification, or context-heavy work; keep small edits, tightly ordered work, shared-file changes, and decisions requiring frequent coordination in the main session.",
-			"Use built-in worker for implementation, verification, and claimed Todo work. Use built-in explore only for unbound read-only investigation; agent_list is not required before using these built-ins.",
-			"After a background terminal notification, inspect agent_list and todo_list, and use agent_output when needed; process completion does not imply Todo completion.",
+			"Use built-in worker for implementation, verification, and claimed Todo work. Use built-in explore only for unbound read-only investigation.",
+			"A background completion arrives as a note in the shared file pointing at the agent's session file; read that file or the shared file when you need details. Process completion does not imply Todo completion.",
 			"Do not start a subagent for a simple answer or a single quick file read.",
 		],
 		parameters: StartParams,
@@ -193,15 +228,15 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 					if (mode === "background") {
 						for (const start of starts) start.detachAbort();
 						const records = starts.map((start) => start.record);
-						return textResult(
-							records.map((record) => `Launched ${record.definition.name} as ${record.agentId}`).join("\n"),
-							{ operation: "start", records },
-						);
+						return textResult(records.map((record) => pointerText(record, manager)).join("\n\n"), {
+							operation: "start",
+							records,
+						});
 					}
 					const records = await Promise.all(starts.map((start) => start.completion));
 					const failed = records.some((record) => record.status !== "completed");
 					return textResult(
-						records.map((record) => outputText(record, "", true)).join("\n\n"),
+						records.map((record) => pointerText(record, manager)).join("\n\n"),
 						{ operation: "start", records },
 						failed,
 					);
@@ -226,76 +261,36 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 	});
 
 	pi.registerTool({
-		name: "agent_list",
-		label: "Agent List",
-		description: "List available subagent definitions and execution history for the current parent session.",
-		parameters: Type.Object({}),
-		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-			try {
-				const projectTrusted = ctx.isProjectTrusted();
-				const records = requireManager(getManager)
-					.list()
-					.filter((record) => projectTrusted || record.definition.source === "user");
-				const definitions = discoverAgents(ctx.cwd, projectTrusted ? "both" : "user").agents;
-				const definitionSummaries = definitions.map(({ name, source, description }) => ({
-					name,
-					source,
-					description,
-				}));
-				const sections: string[] = [];
-				if (definitions.length > 0)
-					sections.push(
-						`Available agents:\n${definitions
-							.map((definition) => `${definition.name} [${definition.source}]: ${definition.description}`)
-							.join("\n")}`,
-					);
-				if (records.length > 0)
-					sections.push(
-						`History:\n${records
-							.map((record) => `${record.agentId} ${record.status} ${record.definition.name}: ${record.task}`)
-							.join("\n")}`,
-					);
-				return textResult(sections.join("\n\n") || "No agents", {
-					operation: "list",
-					records,
-					definitions: definitionSummaries,
-				});
-			} catch (error: unknown) {
-				const message = error instanceof Error ? error.message : String(error);
-				return textResult(message, { operation: "list", records: [], error: message }, true);
-			}
-		},
-		renderResult(result, options, theme) {
-			return renderAgentResult(result.details as AgentToolDetails | undefined, options, theme);
-		},
-	});
-
-	pi.registerTool({
-		name: "agent_output",
-		label: "Agent Output",
+		name: "agent_note",
+		label: "Agent Note",
 		description:
-			"Read a snapshot of running or terminal agent output. Never use this to wait for completion; terminal notifications arrive automatically.",
-		parameters: OutputParams,
+			"Write one note line to the session's shared file: a message to another agent, to the parent session, or to all agents. " +
+			"Delivery is live-only: a running agent receives the note during its current turn; a note to a queued, completed, failed, stopped or interrupted agent is not delivered to it - the main session is told instead and decides whether to resume that agent with your message in the resume prompt. " +
+			"Every note stays in the shared file, so an agent that wants missed notes can read the file directly.",
+		parameters: NoteParams,
 		async execute(_toolCallId, params) {
 			try {
-				const output = await requireManager(getManager).output(
-					params.agentId,
-					params.block ?? false,
-					Math.min(600, Math.max(0, params.timeoutSeconds ?? 30)) * 1000,
-				);
-				return textResult(outputText(output.record, output.transcript, output.ready), {
-					operation: "output",
-					records: [output.record],
-					transcript: output.transcript,
-					ready: output.ready,
+				const text = params.text.trim();
+				if (!text) throw new Error("Note text cannot be empty");
+				const manager = requireManager(getManager);
+				const target = resolveNoteTarget(manager);
+				const recipient = params.to.trim();
+				const valid = validNoteRecipients(manager, target);
+				if (!valid.has(recipient)) {
+					throw new Error(
+						`Unknown note recipient: ${recipient}. Valid recipients: ${[...valid].sort().join(", ")}`,
+					);
+				}
+				const note = appendNoteLine(sharedFilePath(target.rootDir, target.parentSessionId), {
+					to: recipient,
+					from: target.from,
+					text,
 				});
+				return textResult(`Note ${note.seq} sent to ${note.to}`, { operation: "note", records: [] });
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
-				return textResult(message, { operation: "output", records: [], error: message }, true);
+				return textResult(message, { operation: "note", records: [], error: message }, true);
 			}
-		},
-		renderResult(result, options, theme) {
-			return renderAgentResult(result.details as AgentToolDetails | undefined, options, theme);
 		},
 	});
 
@@ -347,7 +342,7 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 				}
 				const record = await started.completion;
 				return textResult(
-					completionNote + outputText(record, "", true),
+					completionNote + pointerText(record, manager),
 					{ operation: "resume", records: [record] },
 					record.status !== "completed",
 				);

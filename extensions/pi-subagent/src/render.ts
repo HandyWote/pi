@@ -1,43 +1,21 @@
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	MessageRenderer,
-	Theme,
-	ToolRenderResultOptions,
-} from "@earendil-works/pi-coding-agent";
-import { Box, type Component, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import type { ExtensionContext, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
+import { type Component, truncateToWidth } from "@earendil-works/pi-tui";
 import type { AgentManager } from "./manager.ts";
-import type { AgentRecord, AgentSource, AgentStatus, AgentTerminalStatus } from "./types.ts";
+import { findSessionFileSync, type SessionStats, sessionFileStats } from "./transcript-view.ts";
+import type { AgentRecord, AgentStatus } from "./types.ts";
 
 export const AGENT_PANEL_WIDGET_KEY = "pi-subagent-agents";
-export const NOTIFICATION_CUSTOM_TYPE = "pi-subagent-notification";
 
 const PANEL_TASK_LIMIT = 40;
-const CARD_TASK_LIMIT = 200;
 const AGENT_PANEL_MAX_ROWS = 8;
-
-/** Terminal notification payload normalized from `details` or, failing that, message text. */
-interface NotificationEntry {
-	agentId: string;
-	definition?: string;
-	status: AgentTerminalStatus;
-	task?: string;
-	result?: string;
-	usage?: { input: number; output: number; toolCount: number };
-}
-
-export interface AgentDefinitionSummary {
-	name: string;
-	source: AgentSource;
-	description: string;
-}
+/** Maximum width of the collapsed failure hint under a rendered tool result. */
+const MAX_ERROR_HINT = 120;
+/** Minimum wall time between session-file path scans for one child session. */
+const SESSION_PATH_REFRESH_MS = 500;
 
 export interface AgentToolDetails {
-	operation: "start" | "list" | "output" | "stop" | "resume";
+	operation: "start" | "stop" | "resume" | "note";
 	records: AgentRecord[];
-	definitions?: AgentDefinitionSummary[];
-	transcript?: string;
-	ready?: boolean;
 	error?: string;
 }
 
@@ -67,6 +45,33 @@ function truncateText(value: string, limit: number): string {
 	// as one terminal line do not break the diff-renderer line model.
 	const singleLine = value.replace(/\s*\n\s*/g, " ").trim();
 	return singleLine.length <= limit ? singleLine : `${singleLine.slice(0, Math.max(0, limit - 3))}...`;
+}
+
+interface SessionPathEntry {
+	path: string | undefined;
+	resolvedAt: number;
+}
+
+const sessionPathCache = new Map<string, SessionPathEntry>();
+
+/**
+ * Child session file for `record`. Render paths are synchronous and run per
+ * frame, so the mid-run directory scan is cached: the file for a given child
+ * session never changes once it exists.
+ */
+export function resolveSessionPath(record: AgentRecord, now = Date.now()): string | undefined {
+	if (record.childSessionPath) return record.childSessionPath;
+	const key = `${record.childSessionDir}\0${record.childSessionId}`;
+	const cached = sessionPathCache.get(key);
+	if (cached && now - cached.resolvedAt < SESSION_PATH_REFRESH_MS) return cached.path;
+	const found = findSessionFileSync(record.childSessionDir, record.childSessionId);
+	sessionPathCache.set(key, { path: found, resolvedAt: now });
+	return found;
+}
+
+/** Cached statistics for the record's child session file (all zeros until it exists). */
+export function recordSessionStats(record: AgentRecord, now = Date.now()): SessionStats {
+	return sessionFileStats(resolveSessionPath(record, now), now);
 }
 
 function statusGlyph(status: AgentStatus): string {
@@ -111,9 +116,11 @@ export function formatDuration(record: AgentRecord, now = Date.now()): string {
 
 export function formatAgentRow(record: AgentRecord, width: number): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
+	// Statistics come from the child session file; this row is built rarely
+	// (command output), so a synchronous read is fine here.
+	const stats = recordSessionStats(record);
 	const model = record.model ?? record.definition.model ?? "main";
-	const summary = `${label} | ${record.status} | ${record.toolCount} tools | ${formatTokens(tokens)} tokens | ${formatDuration(record)} | model ${model}`;
+	const summary = `${label} | ${record.status} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tokens | ${formatDuration(record)} | model ${model}`;
 	return truncateToWidth(summary, Math.max(1, width));
 }
 
@@ -126,190 +133,28 @@ function statusColor(record: AgentRecord): "success" | "error" | "warning" | "mu
 
 function renderRecord(record: AgentRecord, expanded: boolean, theme: Theme): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
+	const stats = recordSessionStats(record);
 	let text = `${theme.fg(statusColor(record), record.status)} ${theme.fg("accent", label)}`;
 	text += theme.fg(
 		"dim",
-		` | ${record.agentId} | ${record.toolCount} tools | ${formatTokens(tokens)} tokens | ${formatDuration(record)}`,
+		` | ${record.agentId} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tokens | ${formatDuration(record)}`,
 	);
 	if (expanded) {
+		// Execution detail lives in the child transcript (`/agents` detail view), not
+		// here; this card only explains what the agent was asked to do and why it failed.
 		text += `\n${theme.fg("muted", "Task: ")}${record.task}`;
-		for (const activity of record.activities) {
-			const prefix = activity.type === "tool" ? ">" : " ";
-			text += `\n${theme.fg("dim", `${prefix} ${activity.text}`)}`;
-		}
 		if (record.error) text += `\n${theme.fg("error", record.error.trim())}`;
 		if (record.cleanupError) text += `\n${theme.fg("warning", `Worktree retained: ${record.cleanupError}`)}`;
-	} else if (record.activities.length > 0) {
-		text += `\n${theme.fg("dim", record.activities.at(-1)?.text ?? "")}`;
+	} else {
+		// Collapsed stays one line per record, so only the first failure line is
+		// worth adding; everything else needs the expanded card.
+		const error = record.error ? truncateText(record.error.trim(), MAX_ERROR_HINT) : "";
+		const cleanup =
+			record.error || !record.cleanupError ? "" : truncateText(record.cleanupError.trim(), MAX_ERROR_HINT);
+		if (error) text += `\n${theme.fg("error", error)}`;
+		else if (cleanup) text += `\n${theme.fg("warning", cleanup)}`;
 	}
 	return text;
-}
-
-// ============================================================================
-// Notification card (registerMessageRenderer)
-// ============================================================================
-
-function isObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isTerminalStatus(value: unknown): value is AgentTerminalStatus {
-	return value === "completed" || value === "failed" || value === "stopped" || value === "interrupted";
-}
-
-function extractMessageText(message: { content: unknown }): string {
-	const content = message.content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content
-		.filter(
-			(part): part is { type: "text"; text: string } =>
-				isObject(part) && part.type === "text" && typeof part.text === "string",
-		)
-		.map((part) => part.text)
-		.join("\n");
-}
-
-function normalizeDetailsEntry(value: unknown): NotificationEntry | undefined {
-	if (!isObject(value)) return undefined;
-	const { agentId, status } = value;
-	if (typeof agentId !== "string" || !isTerminalStatus(status)) return undefined;
-	const definition = typeof value.definition === "string" ? value.definition : undefined;
-	const task = typeof value.task === "string" ? value.task : undefined;
-	const result = typeof value.result === "string" ? value.result : undefined;
-	let usage: NotificationEntry["usage"];
-	if (isObject(value.usage)) {
-		const input = typeof value.usage.input === "number" ? value.usage.input : 0;
-		const output = typeof value.usage.output === "number" ? value.usage.output : 0;
-		const toolCount = typeof value.usage.toolCount === "number" ? value.usage.toolCount : 0;
-		usage = { input, output, toolCount };
-	}
-	return { agentId, definition, status, task, result, usage };
-}
-
-const BATCH_ENTRY_PATTERN =
-	/^\d+\. Subagent (\S+) \(([^)]*)\) (completed|failed|stopped|interrupted)\. Task: (.+?)\. (?:Continue|Stop):/;
-const LEGACY_BATCH_ENTRY_PATTERN = /^\d+\. Subagent (\S+) \(([^)]*)\) (completed|failed|stopped|interrupted)\.$/;
-const SINGLE_STATUS_PATTERN =
-	/^(?:Agent "([^"]*)"|Subagent (\S+) \(([^)]*)\)) (completed|failed|stopped|interrupted)\.$/;
-
-function parseLegacyUsage(line: string | undefined): NotificationEntry["usage"] {
-	if (!line) return undefined;
-	const match = /(\d+) tools?, ([\d,]+) tokens?/.exec(line);
-	if (!match) return undefined;
-	return { input: Number(match[2]!.replace(/,/g, "")), output: 0, toolCount: Number(match[1]!) };
-}
-
-/** Parse the human-readable `content` of a notification (used when `details` are missing or sparse). */
-function parseNotificationContent(content: string): NotificationEntry[] {
-	const lines = content.split("\n");
-	const entries: NotificationEntry[] = [];
-	for (let index = 0; index < lines.length; index++) {
-		const line = lines[index]!;
-		const match = BATCH_ENTRY_PATTERN.exec(line);
-		if (match) {
-			entries.push({
-				agentId: match[1]!,
-				definition: match[2]!,
-				status: match[3] as AgentTerminalStatus,
-				task: match[4]!.trim(),
-			});
-			continue;
-		}
-		const legacy = LEGACY_BATCH_ENTRY_PATTERN.exec(line);
-		if (legacy) {
-			const taskLine = lines[index + 1]?.trim();
-			entries.push({
-				agentId: legacy[1]!,
-				definition: legacy[2]!,
-				status: legacy[3] as AgentTerminalStatus,
-				task: taskLine?.startsWith("Task: ") ? taskLine.slice("Task: ".length) : undefined,
-			});
-		}
-	}
-	if (entries.length > 0) return entries;
-	const statusLine = lines.map((line) => line.trim()).find((line) => SINGLE_STATUS_PATTERN.test(line));
-	if (!statusLine) return [];
-	const single = SINGLE_STATUS_PATTERN.exec(statusLine)!;
-	const resumeLine = lines.find((line) => line.includes("agent_resume "));
-	return [
-		{
-			agentId: single[2] ?? resumeLine?.match(/agent_resume (\S+)/)?.[1] ?? "",
-			definition: single[1] ?? single[3] ?? "",
-			status: single[4] as AgentTerminalStatus,
-			task: lines
-				.find((line) => line.trim().startsWith("Task: "))
-				?.trim()
-				.slice("Task: ".length),
-			result: lines
-				.find((line) => line.trim().startsWith("Recorded result: "))
-				?.trim()
-				.slice("Recorded result: ".length),
-			usage: parseLegacyUsage(lines.find((line) => line.trim().startsWith("Usage: "))),
-		},
-	];
-}
-
-/**
- * Prefer the structured `details` payload; fall back to parsing the message
- * text so older notifications (sparse details or none) still render a card.
- */
-function normalizeNotificationEntries(message: { details?: unknown; content: unknown }): NotificationEntry[] {
-	const details = message.details;
-	let entries: NotificationEntry[] = [];
-	if (Array.isArray(details)) {
-		entries = details.map(normalizeDetailsEntry).filter((entry): entry is NotificationEntry => entry !== undefined);
-	} else {
-		const entry = normalizeDetailsEntry(details);
-		if (entry) entries = [entry];
-	}
-	if (entries.length > 0 && entries.every((entry) => entry.task)) return entries;
-	const parsed = parseNotificationContent(extractMessageText(message));
-	if (parsed.length > 0) return parsed;
-	return entries;
-}
-
-function notificationCardLines(entry: NotificationEntry, theme: Theme, expanded: boolean): string {
-	const agent = entry.definition || entry.agentId;
-	const heading = `${theme.fg(statusGlyphColor(entry.status), `${statusGlyph(entry.status)} ${entry.status}`)} ${theme.fg("accent", agent)}${entry.agentId && entry.agentId !== agent ? theme.fg("dim", ` ${entry.agentId}`) : ""}`;
-	const lines = [heading];
-	if (entry.task) lines.push(`${theme.fg("muted", "Task:")} ${truncateText(entry.task, CARD_TASK_LIMIT)}`);
-	const meta: string[] = [];
-	if (entry.usage)
-		meta.push(`${entry.usage.toolCount} tools`, `${formatTokens(entry.usage.input + entry.usage.output)} tokens`);
-	if (meta.length > 0) lines.push(theme.fg("dim", meta.join(" · ")));
-	if (expanded && entry.result?.trim()) {
-		lines.push(theme.fg("muted", "Result:"));
-		lines.push(theme.fg("toolOutput", entry.result.trim()));
-	}
-	return lines.join("\n");
-}
-
-const renderTerminalNotification: MessageRenderer = (message, options, theme) => {
-	const entries = normalizeNotificationEntries(message);
-	if (entries.length === 0) {
-		const text = extractMessageText(message);
-		return text ? new Text(text, 1, 1) : undefined;
-	}
-	const box = new Box(1, 1, (line) => theme.bg("customMessageBg", line));
-	if (entries.length > 1) {
-		box.addChild(new Text(theme.fg("accent", `${entries.length} subagents reached terminal state`), 0, 0));
-		box.addChild(new Spacer(1));
-	}
-	for (let index = 0; index < entries.length; index++) {
-		if (index > 0) box.addChild(new Spacer(1));
-		box.addChild(new Text(notificationCardLines(entries[index]!, theme, options.expanded), 0, 0));
-	}
-	return box;
-};
-
-/**
- * Register the `pi-subagent-notification` card renderer.
- * Call once per extension factory invocation (next to registerAgentTools).
- */
-export function registerNotificationCard(pi: ExtensionAPI): void {
-	pi.registerMessageRenderer(NOTIFICATION_CUSTOM_TYPE, renderTerminalNotification);
 }
 
 // ============================================================================
@@ -330,23 +175,22 @@ function comparePanelRecords(a: AgentRecord, b: AgentRecord): number {
 }
 
 /**
- * Live row text for the panel: latest assistant output, else the most recent
- * activity (tool call or text), else the launch task before anything happens.
- * Multi-line text is flattened to a single line for the one-row-per-record
- * line model.
+ * Live row text for the panel: the latest assistant text from the child session
+ * file, else the launch task before the child has said anything. Multi-line text
+ * is flattened to a single line for the one-row-per-record line model.
  */
-function panelRowText(record: AgentRecord): string {
-	const lastOutput = record.lastOutput.trim();
-	if (lastOutput) return truncateText(lastOutput, PANEL_TASK_LIMIT);
-	const lastActivity = record.activities.at(-1);
-	if (lastActivity) return truncateText(lastActivity.text, PANEL_TASK_LIMIT);
+function panelRowText(record: AgentRecord, stats: SessionStats): string {
+	const lastText = stats.lastText.trim();
+	if (lastText) return truncateText(lastText, PANEL_TASK_LIMIT);
 	return truncateText(record.task, PANEL_TASK_LIMIT);
 }
 
 function formatPanelRow(record: AgentRecord, theme: Theme, width: number): string {
 	const label = record.definition.displayName ?? record.definition.name;
-	const tokens = record.usage.input + record.usage.output;
-	const row = ` ${theme.fg(statusGlyphColor(record.status), statusGlyph(record.status))} ${theme.fg("accent", label)} ${theme.fg("dim", panelRowText(record))} | ${record.toolCount} tools | ${formatTokens(tokens)} tok | ${formatDuration(record)}`;
+	// `recordSessionStats` throttles per session file (~500ms, size-gated), so the
+	// per-frame row build never re-reads a whole file.
+	const stats = recordSessionStats(record);
+	const row = ` ${theme.fg(statusGlyphColor(record.status), statusGlyph(record.status))} ${theme.fg("accent", label)} ${theme.fg("dim", panelRowText(record, stats))} | ${stats.toolCount} tools | ${formatTokens(stats.tokens)} tok | ${formatDuration(record)}`;
 	return truncateToWidth(row, Math.max(1, width));
 }
 
@@ -420,27 +264,11 @@ export function renderAgentResult(
 ): Component {
 	if (!details) return new BoundedText(theme.fg("muted", "No agent details"));
 	if (details.error) return new BoundedText(theme.fg("error", details.error));
-	if (details.records.length === 0 && !details.definitions?.length)
-		return new BoundedText(theme.fg("muted", "No agents"));
-	const sections: string[] = [];
-	if (details.definitions?.length) {
-		sections.push(
-			details.definitions
-				.map(
-					(definition) =>
-						`${theme.fg("accent", definition.name)} ${theme.fg("dim", `[${definition.source}]`)} ${definition.description}`,
-				)
-				.join("\n"),
-		);
-	}
-	if (details.records.length)
-		sections.push(details.records.map((record) => renderRecord(record, options.expanded, theme)).join("\n\n"));
-	let text = sections.join("\n\n");
-	if (details.operation === "output" && details.transcript && options.expanded) {
-		text += `\n\n${theme.fg("muted", "Transcript")}`;
-		text += `\n${theme.fg("toolOutput", details.transcript.trim())}`;
-	}
-	if (!options.expanded && details.records.some((record) => record.activities.length > 1)) {
+	if (details.records.length === 0) return new BoundedText(theme.fg("muted", "No agents"));
+	let text = details.records.map((record) => renderRecord(record, options.expanded, theme)).join("\n\n");
+	// Expanding only reveals more for records that failed; successful records look
+	// the same in both states, so the hint would be noise there.
+	if (!options.expanded && details.records.some((record) => record.error || record.cleanupError)) {
 		text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
 	}
 	return new BoundedText(text);

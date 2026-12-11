@@ -3,30 +3,38 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
-import type { Message } from "@earendil-works/pi-ai";
-import { AgentRegistry, type ParentProcessIdentity } from "./registry.ts";
+import { reloadAgentDefinitionPrompt } from "./agents.ts";
+import {
+	type AgentLine,
+	appendNoteLine,
+	latestAgentLines,
+	type ParentProcessIdentity,
+	readSharedLines,
+	type SharedLine,
+	SharedStore,
+	sharedFilePath,
+} from "./shared.ts";
 import { SUPERVISOR_FD_ENV, SUPERVISOR_STDIO_SLOT } from "./supervisor-watchdog.ts";
 import {
 	AGENT_PROTOCOL_VERSION,
 	type AgentDefinition,
 	type AgentLifecycleEvent,
 	type AgentMode,
-	type AgentOutput,
 	type AgentRecord,
 	type AgentStatus,
-	emptyUsage,
 	isTerminalStatus,
 	type StartResult,
 } from "./types.ts";
 import { WorktreeService } from "./worktree.ts";
 
 const MAX_CONCURRENCY = 8;
-const MAX_ACTIVITIES = 20;
 const SUBAGENT_COMMAND_ENV = "PI_SUBAGENT_COMMAND";
 const SUBAGENT_PREFIX_ARGS_ENV = "PI_SUBAGENT_PREFIX_ARGS";
+/** State root handed to child sessions; the parent injects it at spawn. */
+export const SUBAGENT_ROOT_DIR_ENV = "PI_SUBAGENT_ROOT_DIR";
 const WORKER_MODELS_FILE = "worker-models.json";
 /** Residue from foreign sessions younger than this is assumed to belong to concurrent live sessions. */
-const STALE_REGISTRY_MS = 7 * 24 * 3600 * 1000;
+const STALE_STATE_MS = 7 * 24 * 3600 * 1000;
 const execFileAsync = promisify(execFile);
 
 interface PendingRun {
@@ -108,6 +116,17 @@ export async function writeWorkerModels(rootDir: string, refs: readonly WorkerMo
 export interface AgentManagerOptions {
 	rootDir: string;
 	parentSessionId: string;
+	/** Absolute path of the main session's `.jsonl` transcript, recorded on the shared file's session line. */
+	parentSessionFile?: string;
+	/**
+	 * pi session directory the children share with the parent (real pi names
+	 * session files `<timestamp>_<sessionId>.jsonl`). Children are spawned
+	 * with `--session-dir` pointing here, so their transcripts stay in pi's
+	 * own session store and the shared file holds references, not copies.
+	 * Falls back to the parent transcript's directory, then to an
+	 * extension-owned directory.
+	 */
+	parentSessionDir?: string;
 	defaultCwd: string;
 	concurrency?: number;
 	invocation?: PiInvocation;
@@ -122,14 +141,6 @@ export interface AgentManagerOptions {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function getTextContent(message: Message): string {
-	if (!Array.isArray(message.content)) return typeof message.content === "string" ? message.content : "";
-	return message.content
-		.filter((part): part is { type: "text"; text: string } => part.type === "text")
-		.map((part) => part.text)
-		.join("\n");
 }
 
 function getPiInvocation(): PiInvocation {
@@ -180,7 +191,7 @@ function entryAgentId(entryName: string): string {
 async function isStalePath(entryPath: string, now: number): Promise<boolean> {
 	try {
 		const stats = await fs.promises.stat(entryPath);
-		return now - stats.mtimeMs >= STALE_REGISTRY_MS;
+		return now - stats.mtimeMs >= STALE_STATE_MS;
 	} catch {
 		// Already gone or unreadable: nothing left to sweep.
 		return false;
@@ -346,10 +357,21 @@ async function findChildSessionPath(sessionDir: string, sessionId: string): Prom
 	return undefined;
 }
 
+/** A running or queued agent whose process may need terminating during recovery. */
+interface RecoverableAgent {
+	agentId: string;
+	pid?: number;
+	processStartToken?: string;
+}
+
 export class AgentManager {
-	readonly registry: AgentRegistry;
-	/** Directory holding registry state; also the location of the worker pool snapshot. */
+	/** Agent state store backed by the session's single shared JSONL file. */
+	readonly store: SharedStore;
+	/** Directory holding shared state; also the location of the worker pool snapshot. */
 	readonly rootDir: string;
+	readonly parentSessionId: string;
+	/** Shared file path handed to agents as the one pointer they need. */
+	readonly sharedFilePath: string;
 	private readonly options: AgentManagerOptions;
 	private readonly concurrency: number;
 	private readonly invocation: PiInvocation;
@@ -357,35 +379,50 @@ export class AgentManager {
 	private readonly processIdentityProbe: (pid: number) => Promise<string | undefined>;
 	private readonly sessionProcessProbe: (sessionId: string) => Promise<number[]>;
 	private readonly worktrees: WorktreeService;
+	/** pi session directory children share with the parent. */
+	private readonly sessionDir: string;
 	private readonly queue: PendingRun[] = [];
 	private readonly active = new Map<string, ActiveRun>();
-	private readonly completions = new Map<string, Promise<AgentRecord>>();
 	private readonly listeners = new Set<(event: AgentLifecycleEvent) => void>();
 	private shuttingDown = false;
 
 	constructor(options: AgentManagerOptions) {
 		this.options = options;
 		this.rootDir = options.rootDir;
+		this.parentSessionId = options.parentSessionId;
 		this.concurrency = Math.max(1, Math.min(options.concurrency ?? 4, MAX_CONCURRENCY));
 		this.invocation = options.invocation ?? getPiInvocation();
 		this.killGraceMs = options.killGraceMs ?? 5000;
 		this.processIdentityProbe = options.processIdentityProbe ?? defaultProcessIdentityProbe;
 		this.sessionProcessProbe = options.sessionProcessProbe ?? defaultSessionProcessProbe;
-		this.registry = new AgentRegistry(options.rootDir, options.parentSessionId);
+		this.sessionDir =
+			options.parentSessionDir ??
+			(options.parentSessionFile ? path.dirname(options.parentSessionFile) : undefined) ??
+			path.join(options.rootDir, "sessions", options.parentSessionId);
+		this.sharedFilePath = sharedFilePath(options.rootDir, options.parentSessionId);
+		this.store = new SharedStore({
+			rootDir: options.rootDir,
+			parentSessionId: options.parentSessionId,
+			parentSessionFile: options.parentSessionFile,
+			// The shared file never copies the system prompt; recovery reloads it
+			// from the definition's source so the file stays a pure index.
+			resolveDefinitionPrompt: (line) =>
+				reloadAgentDefinitionPrompt({ name: line.name, source: line.source, filePath: line.filePath }),
+		});
 		this.worktrees = new WorktreeService(options.rootDir);
 	}
 
 	async initialize(): Promise<void> {
-		await this.registry.load();
-		// Record this process as the registry's owner so foreign sessions can
+		// Record this process as the shared file's owner so foreign sessions can
 		// fact-check our liveness instead of guessing from file mtimes. Uses the
 		// real system probe (not the injectable one): reading our own start time
 		// cannot fail or hang, and test probes must not block initialization.
 		const parentToken = await defaultProcessIdentityProbe(process.pid);
-		if (parentToken !== undefined) {
-			await this.registry.setParentProcessIdentity({ pid: process.pid, processStartToken: parentToken });
-		}
-		const records = this.registry.list();
+		this.store.initialize(
+			parentToken === undefined ? undefined : { pid: process.pid, processStartToken: parentToken },
+		);
+		await this.store.load();
+		const records = this.store.list();
 		// Interrupted records left by a graceful `shutdown()` (e.g. extension reload)
 		// are kept for `/agents` history and resume; only live leftovers mean the
 		// previous parent session crashed. Terminate any orphan children, then
@@ -403,11 +440,11 @@ export class AgentManager {
 	}
 
 	list(): AgentRecord[] {
-		return this.registry.list();
+		return this.store.list();
 	}
 
 	get(agentId: string): AgentRecord | undefined {
-		return this.registry.get(agentId);
+		return this.store.get(agentId);
 	}
 
 	getActiveCount(): number {
@@ -420,7 +457,7 @@ export class AgentManager {
 	}
 
 	republishActive(): void {
-		for (const record of this.registry.list()) {
+		for (const record of this.store.list()) {
 			if (record.status === "queued" || record.status === "running") this.publish(record);
 		}
 	}
@@ -441,7 +478,6 @@ export class AgentManager {
 		const agentId = `agent-${randomUUID()}`;
 		const now = new Date().toISOString();
 		const record: AgentRecord = {
-			version: 2,
 			agentId,
 			runId: randomUUID(),
 			parentSessionId: this.options.parentSessionId,
@@ -455,16 +491,14 @@ export class AgentManager {
 			createdAt: now,
 			updatedAt: now,
 			childSessionId: agentId,
-			childSessionDir: path.join(this.options.rootDir, "sessions", agentId),
+			// Children share the parent's pi session directory; the shared file
+			// records the reference and the transcript stays where pi put it.
+			childSessionDir: this.sessionDir,
 			model: await this.resolveWorkerModel(definition),
-			usage: emptyUsage(),
-			toolCount: 0,
-			lastOutput: "",
-			activities: [],
 			notified: false,
 			lifecycleEventId: randomUUID(),
 		};
-		await this.registry.save(record);
+		this.store.save(record);
 		this.publish(record);
 		const result = this.schedule(record, input.task, input.signal);
 		if (input.signal?.aborted) {
@@ -476,7 +510,7 @@ export class AgentManager {
 
 	async resume(agentId: string, prompt: string, mode?: AgentMode, signal?: AbortSignal): Promise<StartResult> {
 		if (signal?.aborted) throw abortError();
-		const current = this.registry.get(agentId);
+		const current = this.store.get(agentId);
 		if (!current) throw new Error(`Unknown agent: ${agentId}`);
 		if (!isTerminalStatus(current.status)) throw new Error(`Agent ${agentId} is ${current.status}, not resumable`);
 		if (!current.childSessionPath)
@@ -486,7 +520,7 @@ export class AgentManager {
 			throw new Error(`Agent ${agentId} cannot resume because its durable child session is unavailable`);
 		if (signal?.aborted) throw abortError();
 		const now = new Date().toISOString();
-		const record = await this.registry.update(agentId, (entry) => {
+		const record = this.store.update(agentId, (entry) => {
 			if (!isTerminalStatus(entry.status)) throw new Error(`Agent ${agentId} is ${entry.status}, not resumable`);
 			if (entry.childSessionPath !== childSessionPath)
 				throw new Error(`Agent ${agentId} cannot resume because its durable child session changed`);
@@ -514,7 +548,7 @@ export class AgentManager {
 	}
 
 	async stop(agentId: string): Promise<AgentRecord> {
-		const record = this.registry.get(agentId);
+		const record = this.store.get(agentId);
 		if (!record) throw new Error(`Unknown agent: ${agentId}`);
 		const active = this.active.get(agentId);
 		if (record.status === "queued") {
@@ -538,30 +572,6 @@ export class AgentManager {
 		return active.completion;
 	}
 
-	async output(agentId: string, block: boolean, timeoutMs: number): Promise<AgentOutput> {
-		let record = this.registry.get(agentId);
-		if (!record) throw new Error(`Unknown agent: ${agentId}`);
-		if (block && !isTerminalStatus(record.status)) {
-			const completion = this.completions.get(agentId);
-			if (completion) {
-				await new Promise<void>((resolve) => {
-					const timer = setTimeout(resolve, timeoutMs);
-					timer.unref();
-					completion.then(() => {
-						clearTimeout(timer);
-						resolve();
-					});
-				});
-				record = this.registry.get(agentId) ?? record;
-			}
-		}
-		return {
-			record,
-			transcript: this.registry.readTranscript(agentId),
-			ready: isTerminalStatus(record.status),
-		};
-	}
-
 	async shutdown(): Promise<void> {
 		this.shuttingDown = true;
 		const queued = this.queue.splice(0);
@@ -580,77 +590,73 @@ export class AgentManager {
 
 	/**
 	 * Sweep foreign sessions whose state is past the staleness window. A
-	 * registry is only swept when its owning parent process is verifiably not
-	 * alive (or its identity cannot be checked, e.g. legacy registries without
-	 * a recorded parent process), so concurrent live sessions are never touched
-	 * no matter how long they have been idle. Unreferenced residue files with
-	 * no surviving registry are reclaimed once their mtime ages out of the
-	 * window, which also recovers legacy `transcripts/` directories.
+	 * shared file is only swept when its owning parent process is verifiably
+	 * not alive (or its identity cannot be checked), so concurrent live
+	 * sessions are never touched no matter how long they have been idle.
+	 * Unreferenced residue with no surviving shared file is reclaimed once
+	 * its mtime ages out of the window, which also recovers legacy
+	 * directories (`registries/`, `notes/`, `sessions/`, `transcripts/`)
+	 * written by earlier extension versions.
 	 */
 	private async sweepStaleState(): Promise<void> {
 		const now = Date.now();
 		const retainedWorktrees = new Set<string>();
-		await this.sweepStaleRegistries(now, retainedWorktrees);
+		await this.sweepStaleSharedFiles(now, retainedWorktrees);
 		await this.sweepOrphanedEntries(now, retainedWorktrees);
 	}
 
-	/** Sweep foreign registries whose owning parent process is verifiably dead. */
-	private async sweepStaleRegistries(now: number, retainedWorktrees: Set<string>): Promise<void> {
-		let sweptRegistries = 0;
-		for (const entry of await this.listDirectoryEntries("registries")) {
-			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-			const parentSessionId = path.basename(entry.name, ".json");
-			if (parentSessionId === this.registry.parentSessionId) continue;
-			const registryPath = path.join(this.rootDir, "registries", entry.name);
-			if (!(await isStalePath(registryPath, now))) continue;
-			const foreign = new AgentRegistry(this.rootDir, parentSessionId);
-			let records: AgentRecord[] = [];
-			let parentIdentity: ParentProcessIdentity | undefined;
-			try {
-				await foreign.load();
-				records = foreign.list();
-				parentIdentity = foreign.getParentProcessIdentity();
-			} catch {
-				// Corrupt or structurally invalid file: stale residue with nothing
-				// killable; the caller still deletes the file.
-			}
-			// A recorded parent that is still running protects its session no
-			// matter how idle it is; registries without a recorded identity
-			// (legacy) fall back to the mtime-window judgment above.
-			if (await this.recordedParentIsAlive(parentIdentity)) continue;
-			for (const record of records) {
-				if (record.status === "queued" || record.status === "running") {
+	/** Sweep foreign shared files whose owning parent process is verifiably dead. */
+	private async sweepStaleSharedFiles(now: number, retainedWorktrees: Set<string>): Promise<void> {
+		let sweptFiles = 0;
+		for (const entry of await this.listDirectoryEntries("shared")) {
+			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+			const foreignId = path.basename(entry.name, ".jsonl");
+			if (foreignId === this.parentSessionId) continue;
+			const filePath = path.join(this.rootDir, "shared", entry.name);
+			if (!(await isStalePath(filePath, now))) continue;
+			const lines = readSharedLines(filePath);
+			const session = lines.find(
+				(line): line is Extract<SharedLine, { type: "session" }> => line.type === "session",
+			);
+			// A recorded parent that is still running protects its session no matter
+			// how idle it is; files without a recorded identity fall back to the
+			// mtime-window judgment above.
+			if (await this.recordedParentIsAlive(session?.parentProcess)) continue;
+			for (const line of latestAgentLines(lines).values()) {
+				if (line.status === "queued" || line.status === "running") {
 					let terminated = false;
 					try {
 						terminated =
-							record.status === "queued"
-								? await this.terminateRecoveredQueuedProcesses(record)
-								: await this.terminateRecoveredProcess(record);
+							line.status === "queued"
+								? await this.terminateRecoveredQueuedProcesses(line)
+								: await this.terminateRecoveredProcess(line);
 					} catch {
 						// Unverifiable process identity: leave the process alone and
-						// keep reclaiming the record's files.
+						// keep reclaiming the line's residue.
 					}
 					if (terminated)
-						console.error(`[pi-subagent] terminated orphaned ${record.status} subagent ${record.agentId}`);
+						console.error(`[pi-subagent] terminated orphaned ${line.status} subagent ${line.agentId}`);
 				}
-				await this.clearRecordState(record, retainedWorktrees);
+				await this.clearLineResidue(line, retainedWorktrees);
 			}
-			await fs.promises.rm(registryPath, { force: true });
-			sweptRegistries++;
+			// Child session files live in pi's own session directories; they are
+			// ordinary pi sessions and stay there. Only the index is reclaimed.
+			await fs.promises.rm(filePath, { force: true });
+			sweptFiles++;
 		}
-		if (sweptRegistries > 0)
+		if (sweptFiles > 0)
 			console.error(
-				`[pi-subagent] swept ${sweptRegistries} stale ${sweptRegistries === 1 ? "registry" : "registries"} from crashed sessions`,
+				`[pi-subagent] swept ${sweptFiles} stale shared ${sweptFiles === 1 ? "file" : "files"} from crashed sessions`,
 			);
 	}
 
 	/**
 	 * Whether a recorded parent-process identity still corresponds to a living
 	 * pi process. Registries written by this extension version record their
-	 * parent's pid plus process start token, so liveness is a fact check: a
-	 * live parent (even an idle one) protects its session from the sweep.
-	 * `undefined` (legacy registries without the recorded identity) yields
-	 * `false`, falling back to the pre-existing mtime-only judgment.
+	 * parent's pid plus process start token on the session line, so liveness
+	 * is a fact check: a live parent (even an idle one) protects its session
+	 * from the sweep. `undefined` (files without the recorded identity) yields
+	 * `false`, falling back to the mtime-only judgment.
 	 */
 	private async recordedParentIsAlive(identity: ParentProcessIdentity | undefined): Promise<boolean> {
 		if (!identity) return false;
@@ -664,38 +670,38 @@ export class AgentManager {
 	}
 
 	/**
-	 * Reclaim orphaned residue under rootDir that no surviving registry (this
+	 * Reclaim orphaned residue under rootDir that no surviving shared file (this
 	 * session plus fresh foreign ones) references and whose mtime is past the
-	 * staleness window. Residue of just-swept registries is unreferenced by
-	 * construction, so it is reclaimed here subject to the mtime gate.
+	 * staleness window. Residue of just-swept shared files is unreferenced by
+	 * construction, so it is reclaimed here subject to the mtime gate. Legacy
+	 * directories (`registries/`, `notes/`, `sessions/`, `transcripts/`) are
+	 * no longer written; their entries age out the same way.
 	 */
 	private async sweepOrphanedEntries(now: number, retainedWorktrees: Set<string>): Promise<void> {
 		const referencedAgentIds = new Set<string>();
-		for (const record of this.registry.list()) referencedAgentIds.add(record.agentId);
-		for (const entry of await this.listDirectoryEntries("registries")) {
-			if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+		for (const record of this.store.list()) referencedAgentIds.add(record.agentId);
+		// Fresh foreign shared files still reference their agents' residue.
+		for (const entry of await this.listDirectoryEntries("shared")) {
+			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+			if (path.basename(entry.name, ".jsonl") === this.parentSessionId) continue;
 			try {
-				const parsed: unknown = JSON.parse(
-					await fs.promises.readFile(path.join(this.rootDir, "registries", entry.name), "utf8"),
-				);
-				if (!isRecord(parsed) || !Array.isArray(parsed.records)) continue;
-				for (const value of parsed.records) {
-					if (isRecord(value) && typeof value.agentId === "string") referencedAgentIds.add(value.agentId);
-				}
+				for (const line of latestAgentLines(
+					readSharedLines(path.join(this.rootDir, "shared", entry.name)),
+				).values())
+					referencedAgentIds.add(line.agentId);
 			} catch {
-				// Corrupt or unreadable registry: nothing referenceable. Stale ones
-				// were already deleted above, so anything left here is fresh and its
-				// residue is protected by the mtime gate below.
+				// Unreadable file: nothing referenceable. Stale ones were already
+				// deleted above; anything left here is fresh and mtime-protected.
 			}
 		}
 		let removedEntries = 0;
 		let prunedWorktrees = false;
-		for (const directory of ["sessions", "worktrees", "prompts", "transcripts"]) {
+		for (const directory of ["worktrees", "prompts", "sessions", "registries", "notes", "transcripts"]) {
 			for (const entry of await this.listDirectoryEntries(directory)) {
 				if (referencedAgentIds.has(entryAgentId(entry.name))) continue;
 				const entryPath = path.join(this.rootDir, directory, entry.name);
 				if (!(await isStalePath(entryPath, now))) continue;
-				// The entry is unreferenced by any registry, but a worktree may
+				// The entry is unreferenced by any shared file, but a worktree may
 				// still hold uncommitted user work even after the staleness window:
 				// dirty worktrees are never destroyed, only reported. Clean ones
 				// (and every other directory) are reclaimed.
@@ -714,13 +720,6 @@ export class AgentManager {
 			}
 		}
 		if (prunedWorktrees) await this.worktrees.pruneOrphaned(this.options.defaultCwd);
-		for (const entry of await this.listDirectoryEntries("registries")) {
-			if (!entry.name.endsWith(".tmp")) continue;
-			const entryPath = path.join(this.rootDir, "registries", entry.name);
-			if (!(await isStalePath(entryPath, now))) continue;
-			await fs.promises.rm(entryPath, { force: true });
-			removedEntries++;
-		}
 		if (removedEntries > 0)
 			console.error(
 				`[pi-subagent] swept ${removedEntries} orphaned state ${removedEntries === 1 ? "entry" : "entries"}`,
@@ -737,16 +736,23 @@ export class AgentManager {
 	}
 
 	/**
-	 * Per-record equivalent of clearState for a swept foreign record: remove
-	 * the child session directory, prompt file, worktree, and branch. The
-	 * transcript is deliberately untouched here; the orphan sweep reclaims
-	 * transcript files once no registry references them.
+	 * Reclaim one swept agent line's residue: prompt file, worktree, and
+	 * branch. The child session file itself is untouched - it lives in pi's
+	 * own session directory and is pi's to manage.
 	 */
-	private async clearRecordState(record: AgentRecord, retainedWorktrees: Set<string>): Promise<void> {
-		await fs.promises.rm(record.childSessionDir, { recursive: true, force: true });
-		await fs.promises.rm(path.join(this.rootDir, "prompts", `${record.agentId}.md`), { force: true });
-		await this.cleanupWorktreeForRecord(record, retainedWorktrees);
-		await this.deleteBranchBestEffort(record);
+	private async clearLineResidue(line: AgentLine, retainedWorktrees: Set<string>): Promise<void> {
+		await fs.promises.rm(path.join(this.rootDir, "prompts", `${line.agentId}.md`), { force: true });
+		if (!line.worktreePath) return;
+		const removeError = await this.worktrees.cleanup(line.worktreePath, line.cwd);
+		if (removeError === undefined) {
+			await this.deleteBranchBestEffort({ agentId: line.agentId, cwd: line.cwd });
+			return;
+		}
+		retainedWorktrees.add(line.worktreePath);
+		console.error(
+			`[pi-subagent] retained worktree for agent ${line.agentId} with uncommitted changes: ${line.worktreePath} ` +
+				`(uncommitted changes are yours to keep or discard)`,
+		);
 	}
 
 	/**
@@ -795,38 +801,38 @@ export class AgentManager {
 	}
 
 	/**
-	 * Delete every file and branch this session owns, scoped to this manager's
-	 * parent session. The shared `rootDir` is never removed because other pi
-	 * sessions store their state alongside this one.
+	 * Delete this session's persisted state, scoped to this manager's parent
+	 * session: the shared file plus per-agent residue (prompt files,
+	 * worktrees, branches). Child session files live in pi's own session
+	 * directory; they are ordinary pi sessions and stay there. The shared
+	 * `rootDir` is never removed because other pi sessions store their state
+	 * alongside this one.
 	 */
 	private async clearState(): Promise<void> {
-		const records = this.registry.list();
+		const records = this.store.list();
 		for (const record of records) {
-			// Transcripts are process-local memory owned by the buffer; drop them here.
-			this.registry.transcripts.clear(record.agentId);
-			await fs.promises.rm(record.childSessionDir, { recursive: true, force: true });
 			await fs.promises.rm(path.join(this.rootDir, "prompts", `${record.agentId}.md`), { force: true });
 			await this.cleanupWorktreeForRecord(record);
 			await this.deleteBranchBestEffort(record);
 		}
-		await fs.promises.rm(this.registry.registryPath, { force: true });
+		await fs.promises.rm(this.store.filePath, { force: true });
 		// The worker-pool snapshot is shared configuration, not session state;
 		// it survives shutdown so the pool does not reset on every exit.
-		// Remove now-empty session directories. rmdir only succeeds when a directory
-		// is empty, so parallel sessions sharing the root keep their own state.
-		for (const directory of ["sessions", "prompts", "registries", "worktrees", ""]) {
+		// Remove now-empty directories. rmdir only succeeds when a directory is
+		// empty, so parallel sessions sharing the root keep their own state.
+		for (const directory of ["prompts", "worktrees", "shared", ""]) {
 			try {
 				await fs.promises.rmdir(path.join(this.rootDir, directory));
 			} catch {
 				// Not empty or already gone; leave it for the other sessions.
 			}
 		}
-		// Reload so the in-memory records match the now-empty registry; the file
-		// is gone, so load() resets to an empty map and the manager stays usable.
-		await this.registry.load();
+		// The shared file is gone; drop the in-memory records so the manager
+		// stays usable (fresh state is appended on the next start).
+		this.store.reset();
 	}
 
-	private async deleteBranchBestEffort(record: AgentRecord): Promise<void> {
+	private async deleteBranchBestEffort(record: Pick<AgentRecord, "agentId" | "cwd">): Promise<void> {
 		const branch = `pi-subagent/${record.agentId}`;
 		try {
 			const { stdout } = await execFileAsync("git", ["-C", record.cwd, "rev-parse", "--show-toplevel"], {
@@ -884,13 +890,13 @@ export class AgentManager {
 	}
 
 	private async run(pending: PendingRun): Promise<AgentRecord> {
-		let record = this.registry.get(pending.agentId);
+		let record = this.store.get(pending.agentId);
 		if (!record) throw new Error(`Unknown agent: ${pending.agentId}`);
 		let runCwd = record.cwd;
 		if (record.isolation === "worktree") {
 			const worktree = await this.worktrees.create(record.agentId, record.cwd);
 			runCwd = worktree.cwd;
-			record = await this.registry.update(record.agentId, (entry) => ({
+			record = this.store.update(record.agentId, (entry) => ({
 				...entry,
 				worktreePath: worktree.path,
 				worktreeBranch: worktree.branch,
@@ -900,6 +906,8 @@ export class AgentManager {
 		if (preparingRun?.desiredStatus) {
 			return this.finishWithoutProcess(record.agentId, preparingRun.desiredStatus, "Stopped before launch");
 		}
+		// The session directory is the parent's own (pi creates it); mkdir is a
+		// no-op there but covers the fallback directory in tests.
 		await fs.promises.mkdir(record.childSessionDir, { recursive: true });
 		const afterSessionDirectory = this.active.get(record.agentId)?.desiredStatus;
 		if (afterSessionDirectory)
@@ -937,6 +945,7 @@ export class AgentManager {
 				parentSessionId: record.parentSessionId,
 				metadata: record.metadata,
 			}),
+			[SUBAGENT_ROOT_DIR_ENV]: this.options.rootDir,
 		};
 		const child = spawn(
 			this.invocation.command,
@@ -963,18 +972,14 @@ export class AgentManager {
 			const lines = stdoutBuffer.split("\n");
 			stdoutBuffer = lines.pop() ?? "";
 			for (const line of lines) {
-				processing = processing.then(async () => {
-					if (await this.processLine(agentId, line)) resolveSettled();
+				processing = processing.then(() => {
+					if (this.processLine(line)) resolveSettled();
 				});
 			}
 		});
 		const stdoutEnded = new Promise<void>((resolve) => childStdout.once("end", resolve));
 		childStderr.on("data", (chunk: Buffer) => {
-			const text = chunk.toString("utf8");
-			stderrBuffer += text;
-			processing = processing.then(() => {
-				this.registry.appendTranscript(agentId, { type: "stderr", text, timestamp: Date.now() });
-			});
+			stderrBuffer += chunk.toString("utf8");
 		});
 		const stderrEnded = new Promise<void>((resolve) => childStderr.once("end", resolve));
 		const exitPromise = new Promise<
@@ -998,7 +1003,7 @@ export class AgentManager {
 			await processing;
 			throw new Error(`Cannot establish process identity for agent ${record.agentId}`);
 		}
-		record = await this.registry.update(record.agentId, (entry) => ({
+		record = this.store.update(record.agentId, (entry) => ({
 			...entry,
 			status: "running",
 			startedAt: started,
@@ -1021,8 +1026,8 @@ export class AgentManager {
 		if (!exit.ok) throw exit.error;
 		await Promise.all([stdoutEnded, stderrEnded]);
 		if (stdoutBuffer.trim()) {
-			processing = processing.then(async () => {
-				await this.processLine(record.agentId, stdoutBuffer);
+			processing = processing.then(() => {
+				this.processLine(stdoutBuffer);
 			});
 		}
 		await processing;
@@ -1040,60 +1045,21 @@ export class AgentManager {
 		return this.finish(record.agentId, status, message, exit.code ?? undefined);
 	}
 
-	private async processLine(agentId: string, line: string): Promise<boolean> {
+	/**
+	 * The stdout stream only reports one thing the manager still needs:
+	 * `agent_settled`, the child's own "work is done" signal that lets a
+	 * well-behaved agent finish without waiting for the process to exit.
+	 * Execution details were never this stream's business - they live in the
+	 * child session file, and the shared file holds only references.
+	 */
+	private processLine(line: string): boolean {
 		if (!line.trim()) return false;
-		let event: unknown;
 		try {
-			event = JSON.parse(line);
+			const event: unknown = JSON.parse(line);
+			return isRecord(event) && event.type === "agent_settled";
 		} catch {
-			event = { type: "stdout", text: line, timestamp: Date.now() };
-		}
-		this.registry.appendTranscript(agentId, event);
-		if (!isRecord(event)) return false;
-		if (event.type === "agent_settled") return true;
-		if (event.type !== "message_end" && event.type !== "tool_result_end") return false;
-		if (!isRecord(event.message) || !Array.isArray(event.message.content)) return false;
-		if (event.message.role !== "assistant" && event.message.role !== "toolResult") return false;
-		if (event.message.role === "assistant" && (!isRecord(event.message.usage) || !isRecord(event.message.usage.cost)))
 			return false;
-		const message = event.message as unknown as Message;
-		const text = getTextContent(message);
-		const updated = await this.registry.update(agentId, (entry) => {
-			const activities = [...entry.activities];
-			let toolCount = entry.toolCount;
-			let usage = entry.usage;
-			let model = entry.model;
-			if (message.role === "assistant") {
-				for (const part of message.content) {
-					if (part.type === "toolCall") {
-						toolCount++;
-						activities.push({ type: "tool", text: part.name, timestamp: message.timestamp });
-					}
-				}
-				usage = {
-					input: usage.input + message.usage.input,
-					output: usage.output + message.usage.output,
-					cacheRead: usage.cacheRead + message.usage.cacheRead,
-					cacheWrite: usage.cacheWrite + message.usage.cacheWrite,
-					cost: usage.cost + message.usage.cost.total,
-					contextTokens: message.usage.totalTokens,
-					turns: usage.turns + 1,
-				};
-				model = message.model;
-			}
-			if (text) activities.push({ type: "text", text, timestamp: Date.now() });
-			return {
-				...entry,
-				activities: activities.slice(-MAX_ACTIVITIES),
-				toolCount,
-				usage,
-				model,
-				lastOutput: text || entry.lastOutput,
-				updatedAt: new Date().toISOString(),
-			};
-		});
-		this.notifySubscribers(updated);
-		return false;
+		}
 	}
 
 	private async finishWithoutProcess(agentId: string, status: AgentStatus, error?: string): Promise<AgentRecord> {
@@ -1102,13 +1068,13 @@ export class AgentManager {
 
 	private async finish(agentId: string, status: AgentStatus, error?: string, exitCode?: number): Promise<AgentRecord> {
 		const endedAt = new Date().toISOString();
-		const current = this.registry.get(agentId);
+		const current = this.store.get(agentId);
 		if (!current) throw new Error(`Unknown agent: ${agentId}`);
 		const childSessionPath = await findChildSessionPath(current.childSessionDir, current.childSessionId);
 		const cleanupError = current.worktreePath
 			? await this.worktrees.cleanup(current.worktreePath, current.cwd)
 			: undefined;
-		let record = await this.registry.update(agentId, (entry) => ({
+		let record = this.store.update(agentId, (entry) => ({
 			...entry,
 			status,
 			endedAt,
@@ -1124,7 +1090,8 @@ export class AgentManager {
 		}));
 		const event = this.publish(record);
 		if (record.mode === "background" && !record.notified) {
-			record = await this.registry.update(agentId, (entry) => ({ ...entry, notified: true }));
+			record = this.store.update(agentId, (entry) => ({ ...entry, notified: true }));
+			this.writeCompletionNote(record);
 			try {
 				this.options.onTerminal?.(record, event);
 			} catch {
@@ -1132,9 +1099,31 @@ export class AgentManager {
 			}
 		}
 		this.active.delete(agentId);
-		this.completions.delete(agentId);
 		this.drain();
 		return record;
+	}
+
+	/**
+	 * Append the completion note a background agent leaves for its parent,
+	 * inside the shared file itself: a one-line pointer to the terminal state
+	 * and the durable child session. It carries no result text and no
+	 * instruction - the parent decides whether to read the session file. The
+	 * note line is the transport; the parent-side watcher injects it.
+	 */
+	private writeCompletionNote(record: AgentRecord): void {
+		const sessionFile = record.childSessionPath ? ` Session file: ${record.childSessionPath}` : "";
+		const text = `Subagent ${record.agentId} ${record.status}.${sessionFile}`;
+		try {
+			appendNoteLine(this.sharedFilePath, {
+				to: record.parentSessionId,
+				from: record.agentId,
+				text,
+			});
+		} catch (error: unknown) {
+			console.error(
+				`[pi-subagent] cannot append completion note for ${record.agentId}: ${error instanceof Error ? error.message : error}`,
+			);
+		}
 	}
 
 	private publish(record: AgentRecord): AgentLifecycleEvent {
@@ -1151,7 +1140,7 @@ export class AgentManager {
 		try {
 			this.options.onLifecycle?.(event);
 		} catch {
-			// Live events are advisory; durable registry state remains authoritative.
+			// Live events are advisory; durable shared-file state remains authoritative.
 		}
 		this.notifySubscribers(record, event);
 		return event;
@@ -1189,56 +1178,59 @@ export class AgentManager {
 			removeAbortListener = () => signal.removeEventListener("abort", abort);
 		}
 		this.queue.push({ agentId: record.agentId, prompt, resolve: completionResolve, removeAbortListener });
-		this.completions.set(record.agentId, completion);
 		if (signal?.aborted) abort();
 		this.drain();
 		return { record, completion, detachAbort: removeAbortListener };
 	}
 
-	private async terminateRecoveredProcess(record: AgentRecord): Promise<boolean> {
-		if (record.pid === undefined || record.processStartToken === undefined) return false;
-		const identity = await this.processIdentityProbe(record.pid);
+	private async terminateRecoveredProcess(agent: RecoverableAgent): Promise<boolean> {
+		if (agent.pid === undefined || agent.processStartToken === undefined) return false;
+		const identity = await this.processIdentityProbe(agent.pid);
 		if (identity === undefined) {
-			if (processIsAlive(record.pid))
-				throw new Error(`Cannot verify recovered agent process ${record.pid}; refusing unsafe recovery`);
+			if (processIsAlive(agent.pid))
+				throw new Error(`Cannot verify recovered agent process ${agent.pid}; refusing unsafe recovery`);
 			return false;
 		}
-		if (identity !== record.processStartToken) return false;
+		if (identity !== agent.processStartToken) return false;
 		try {
-			process.kill(record.pid, "SIGTERM");
+			process.kill(agent.pid, "SIGTERM");
 		} catch (error: unknown) {
 			if (isRecord(error) && error.code === "ESRCH") return false;
 			throw error;
 		}
-		if (await this.waitForRecoveredExit(record.pid, record.processStartToken, this.killGraceMs)) return true;
+		if (await this.waitForRecoveredExit(agent.pid, agent.processStartToken, this.killGraceMs)) return true;
 		try {
-			process.kill(record.pid, "SIGKILL");
+			process.kill(agent.pid, "SIGKILL");
 		} catch (error: unknown) {
 			if (isRecord(error) && error.code === "ESRCH") return false;
 			throw error;
 		}
-		if (!(await this.waitForRecoveredExit(record.pid, record.processStartToken, this.killGraceMs))) {
-			throw new Error(`Unable to terminate recovered agent process ${record.pid}`);
+		if (!(await this.waitForRecoveredExit(agent.pid, agent.processStartToken, this.killGraceMs))) {
+			throw new Error(`Unable to terminate recovered agent process ${agent.pid}`);
 		}
 		return true;
 	}
 
-	private async terminateRecoveredQueuedProcesses(record: AgentRecord): Promise<boolean> {
+	private async terminateRecoveredQueuedProcesses(agent: Pick<AgentRecord, "agentId">): Promise<boolean> {
 		let terminated = false;
-		for (const pid of await this.sessionProcessProbe(record.childSessionId)) {
+		// The child session id equals the agent id by construction, so queued
+		// orphans (which have no pid yet) are found by scanning for processes
+		// started with this agent's session id.
+		const sessionId = agent.agentId;
+		for (const pid of await this.sessionProcessProbe(sessionId)) {
 			const identity = await this.processIdentityProbe(pid);
-			if (!(await this.sessionProcessMatches(record.childSessionId, pid))) continue;
+			if (!(await this.sessionProcessMatches(sessionId, pid))) continue;
 			try {
 				process.kill(pid, "SIGTERM");
 			} catch (error: unknown) {
 				if (isRecord(error) && error.code === "ESRCH") continue;
 				throw error;
 			}
-			if (await this.waitForRecoveredSessionExit(pid, record.childSessionId, identity, this.killGraceMs)) {
+			if (await this.waitForRecoveredSessionExit(pid, sessionId, identity, this.killGraceMs)) {
 				terminated = true;
 				continue;
 			}
-			if (!(await this.sessionProcessMatches(record.childSessionId, pid))) {
+			if (!(await this.sessionProcessMatches(sessionId, pid))) {
 				terminated = true;
 				continue;
 			}
@@ -1252,7 +1244,7 @@ export class AgentManager {
 				if (isRecord(error) && error.code === "ESRCH") continue;
 				throw error;
 			}
-			if (!(await this.waitForRecoveredSessionExit(pid, record.childSessionId, identity, this.killGraceMs))) {
+			if (!(await this.waitForRecoveredSessionExit(pid, sessionId, identity, this.killGraceMs))) {
 				throw new Error(`Unable to terminate recovered queued agent process ${pid}`);
 			}
 			terminated = true;

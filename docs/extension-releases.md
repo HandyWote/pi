@@ -41,4 +41,6 @@ pi-foo@0.3.0
 
 A rerun accepts tags already pointing at the release commit and skips versions already present on npm. A failed publish cannot leave a new release tag ahead of its npm package.
 
-Each new npm package must be bootstrapped once and configured to trust `.github/workflows/publish-extensions.yml` in the `npm-publish` GitHub environment.
+Each new npm package must be bootstrapped once (a first manual publish) and given a credential for the `npm-publish` environment.
+
+The workflow authenticates with a granular npm access token stored as the `NPM_TOKEN` environment secret. It cannot use OIDC trusted publishing yet: npm's token exchange rejects GitHub repositories that use immutable subject claims (`repo:owner@id/repo@id:ref:...`), which are mandatory for repositories created after 2026-07-15 and cannot be disabled (`PUT /repos/{owner}/{repo}/actions/oidc/customization/sub` with `use_immutable_subject: false` reports success but leaves the setting on). The registry answers `package not found` and npm falls back to whatever credential it has. See npm/cli#9969; once that is fixed, remove `registry-url` and `NODE_AUTH_TOKEN` from the workflow and reinstate the trusted publisher.

@@ -83,11 +83,13 @@ async function writeForeignSharedFile(
 	sessionId: string,
 	lines: AgentLine[],
 	parentProcess?: ParentProcessIdentity,
+	parentSessionFile?: string,
 ): Promise<string> {
 	const filePath = sharedFilePath(stateRoot(root), sessionId);
 	ensureSharedFile(filePath, {
 		type: "session",
 		parentSessionId: sessionId,
+		...(parentSessionFile ? { parentSessionFile } : {}),
 		...(parentProcess ? { parentProcess } : {}),
 	});
 	for (const line of lines) appendLine(filePath, line);
@@ -169,7 +171,8 @@ afterEach(async () => {
 			// Already gone.
 		}
 	}
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of tempRoots.splice(0))
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("startup sweep", () => {
@@ -251,6 +254,85 @@ describe("startup sweep", () => {
 		// The residue is unreferenced once its shared file is gone.
 		expect(fs.existsSync(line.sessionDir)).toBe(false);
 		expect(fs.existsSync(transcriptPath)).toBe(false);
+		// The shared directory stays for every other session's watcher.
+		expect(fs.existsSync(path.join(stateRoot(root), "shared"))).toBe(true);
+	});
+
+	it("keeps a stale shared file while its recorded main-session transcript exists", async () => {
+		const root = temporaryDirectory();
+		const parentSessionDirPath = path.join(root, "sessions");
+		fs.mkdirSync(parentSessionDirPath, { recursive: true });
+		const parentSessionFile = path.join(parentSessionDirPath, "parent-kept.jsonl");
+		fs.writeFileSync(parentSessionFile, "{}\n");
+		const parentPid = await deadPid();
+		const line = foreignAgentLine(root, "agent-kept-by-session");
+		const filePath = await writeForeignSharedFile(
+			root,
+			"parent-kept-by-session",
+			[line],
+			{ pid: parentPid, processStartToken: "proc:dead-parent-session" },
+			parentSessionFile,
+		);
+		const { promptPath } = writeResidue(root, line);
+		await agePath(filePath, 8);
+		await agePath(line.sessionDir, 8);
+		await agePath(promptPath, 8);
+
+		const manager = createManager(root, { processIdentityProbe: async () => undefined });
+		await manager.initialize();
+
+		expect(fs.existsSync(filePath)).toBe(true);
+		expect(fs.existsSync(promptPath)).toBe(true);
+		expect(fs.existsSync(line.sessionDir)).toBe(true);
+	});
+
+	it("sweeps only the stale shared file whose main-session transcript is missing", async () => {
+		const root = temporaryDirectory();
+		const parentSessionDirPath = path.join(root, "sessions");
+		fs.mkdirSync(parentSessionDirPath, { recursive: true });
+		const existingSessionFile = path.join(parentSessionDirPath, "parent-alive.jsonl");
+		fs.writeFileSync(existingSessionFile, "{}\n");
+		const parentPid = await deadPid();
+
+		const keptLine = foreignAgentLine(root, "agent-kept");
+		const keptFile = await writeForeignSharedFile(
+			root,
+			"parent-alive",
+			[keptLine],
+			{ pid: parentPid, processStartToken: "proc:dead-parent-alive" },
+			existingSessionFile,
+		);
+		const kept = writeResidue(root, keptLine);
+
+		const sweptLine = foreignAgentLine(root, "agent-swept");
+		const sweptFile = await writeForeignSharedFile(
+			root,
+			"parent-gone",
+			[sweptLine],
+			{ pid: parentPid, processStartToken: "proc:dead-parent-gone" },
+			path.join(parentSessionDirPath, "parent-gone.jsonl"),
+		);
+		const swept = writeResidue(root, sweptLine);
+
+		for (const pathToAge of [
+			keptFile,
+			kept.promptPath,
+			keptLine.sessionDir,
+			sweptFile,
+			swept.promptPath,
+			sweptLine.sessionDir,
+		]) {
+			await agePath(pathToAge, 8);
+		}
+
+		const manager = createManager(root, { processIdentityProbe: async () => undefined });
+		await manager.initialize();
+
+		expect(fs.existsSync(keptFile)).toBe(true);
+		expect(fs.existsSync(kept.promptPath)).toBe(true);
+		expect(fs.existsSync(sweptFile)).toBe(false);
+		expect(fs.existsSync(swept.promptPath)).toBe(false);
+		expect(fs.existsSync(path.join(stateRoot(root), "shared"))).toBe(true);
 	});
 
 	it("sweeps a stale foreign shared file whose recorded parent identity was reused by another process", async () => {

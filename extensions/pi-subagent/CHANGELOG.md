@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-28
+
+### Fixed
+
+- Kept each main session's shared record file and the shared directory across session cleanup, so completion-note watchers stay valid; stale shared files are now removed only after the corresponding main session transcript is gone ([#3](https://github.com/HandyWote/pi/issues/3)).
+
 ## [1.0.1] - 2026-12-11
 
 ### Fixed

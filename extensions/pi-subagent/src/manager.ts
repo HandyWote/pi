@@ -605,7 +605,12 @@ export class AgentManager {
 		await this.sweepOrphanedEntries(now, retainedWorktrees);
 	}
 
-	/** Sweep foreign shared files whose owning parent process is verifiably dead. */
+	/**
+	 * Sweep foreign shared files whose owning main session is gone and whose
+	 * parent process is verifiably dead. A shared file is kept while its
+	 * recorded main-session transcript still exists, regardless of mtime or
+	 * process liveness; the shared directory itself is never removed.
+	 */
 	private async sweepStaleSharedFiles(now: number, retainedWorktrees: Set<string>): Promise<void> {
 		let sweptFiles = 0;
 		for (const entry of await this.listDirectoryEntries("shared")) {
@@ -618,6 +623,9 @@ export class AgentManager {
 			const session = lines.find(
 				(line): line is Extract<SharedLine, { type: "session" }> => line.type === "session",
 			);
+			// A surviving main-session transcript protects its shared file no matter
+			// how old the file is or whether its recorded process is still alive.
+			if (session?.parentSessionFile && fs.existsSync(session.parentSessionFile)) continue;
 			// A recorded parent that is still running protects its session no matter
 			// how idle it is; files without a recorded identity fall back to the
 			// mtime-window judgment above.
@@ -794,42 +802,55 @@ export class AgentManager {
 		);
 	}
 
-	/** Terminate children, then delete this session's persisted state. */
+	/**
+	 * Terminate children and clean per-agent runtime residue. The session's
+	 * shared file stays on disk so other sessions' watchers keep their
+	 * directory and the session history remains readable.
+	 */
 	async destroy(): Promise<void> {
 		await this.shutdown();
-		await this.clearState();
+		await this.clearRuntimeState();
+		// The worker-pool snapshot is shared configuration, not session state;
+		// it survives shutdown so the pool does not reset on every exit.
+		await this.removeEmptyRuntimeDirectories();
+		this.store.reset();
 	}
 
 	/**
-	 * Delete this session's persisted state, scoped to this manager's parent
-	 * session: the shared file plus per-agent residue (prompt files,
-	 * worktrees, branches). Child session files live in pi's own session
-	 * directory; they are ordinary pi sessions and stay there. The shared
-	 * `rootDir` is never removed because other pi sessions store their state
-	 * alongside this one.
+	 * Delete this session's crashed live state on startup recovery: runtime
+	 * residue plus its shared file. The shared directory and rootDir stay in
+	 * place because parallel pi sessions watch and store state there.
 	 */
 	private async clearState(): Promise<void> {
-		const records = this.store.list();
-		for (const record of records) {
+		await this.clearRuntimeState();
+		await fs.promises.rm(this.store.filePath, { force: true });
+		await this.removeEmptyRuntimeDirectories();
+		// The shared file is gone; drop the in-memory records so the manager
+		// stays usable (fresh state is appended on the next start).
+		this.store.reset();
+	}
+
+	/** Remove per-agent prompt files, worktrees, and branches for this session. */
+	private async clearRuntimeState(): Promise<void> {
+		for (const record of this.store.list()) {
 			await fs.promises.rm(path.join(this.rootDir, "prompts", `${record.agentId}.md`), { force: true });
 			await this.cleanupWorktreeForRecord(record);
 			await this.deleteBranchBestEffort(record);
 		}
-		await fs.promises.rm(this.store.filePath, { force: true });
-		// The worker-pool snapshot is shared configuration, not session state;
-		// it survives shutdown so the pool does not reset on every exit.
-		// Remove now-empty directories. rmdir only succeeds when a directory is
-		// empty, so parallel sessions sharing the root keep their own state.
-		for (const directory of ["prompts", "worktrees", "shared", ""]) {
+	}
+
+	/**
+	 * Remove empty runtime directories. Never touches shared/ or rootDir:
+	 * other sessions watch shared/ and keep their own state under rootDir.
+	 */
+	private async removeEmptyRuntimeDirectories(): Promise<void> {
+		for (const directory of ["prompts", "worktrees"]) {
 			try {
 				await fs.promises.rmdir(path.join(this.rootDir, directory));
 			} catch {
 				// Not empty or already gone; leave it for the other sessions.
 			}
 		}
-		// The shared file is gone; drop the in-memory records so the manager
-		// stays usable (fresh state is appended on the next start).
-		this.store.reset();
 	}
 
 	private async deleteBranchBestEffort(record: Pick<AgentRecord, "agentId" | "cwd">): Promise<void> {

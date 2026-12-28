@@ -198,7 +198,8 @@ function processIsAlive(pid: number): boolean {
 
 afterEach(() => {
 	vi.unstubAllEnvs();
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of tempRoots.splice(0))
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("AgentManager", () => {
@@ -649,6 +650,7 @@ describe("AgentManager", () => {
 		expect(manager.list()).toEqual([]);
 		expect(manager.getActiveCount()).toBe(0);
 		expect(fs.existsSync(filePath)).toBe(false);
+		expect(fs.existsSync(path.join(stateRoot(root), "shared"))).toBe(true);
 		expect(fs.existsSync(path.join(stateRoot(root), "prompts", "agent-orphan.md"))).toBe(false);
 		// Child session files are ordinary pi sessions; teardown keeps them.
 		expect(fs.existsSync(childSessionPath)).toBe(true);
@@ -753,7 +755,7 @@ describe("AgentManager", () => {
 		expect((await started.completion).status).toBe("interrupted");
 	});
 
-	it("removes session state on destroy and keeps the child session file", async () => {
+	it("cleans runtime state on destroy and keeps the shared file, directory, and child session", async () => {
 		const root = temporaryDirectory();
 		const manager = createManager(root);
 		await manager.initialize();
@@ -764,11 +766,40 @@ describe("AgentManager", () => {
 
 		await manager.destroy();
 
-		expect(fs.existsSync(sharedFile(root))).toBe(false);
+		// The shared file and its directory stay readable for other sessions.
+		expect(fs.existsSync(sharedFile(root))).toBe(true);
+		expect(fs.existsSync(path.join(stateRoot(root), "shared"))).toBe(true);
+		expect(sharedLines(root).filter((line) => line.type === "agent").length).toBeGreaterThan(0);
+		expect(latestAgent(root, started.record.agentId)?.status).toBe("completed");
 		expect(fs.existsSync(path.join(stateRoot(root), "prompts", `${started.record.agentId}.md`))).toBe(false);
 		// Child sessions belong to pi's own session store, not to extension state.
 		expect(fs.existsSync(completed.childSessionPath ?? "")).toBe(true);
 		expect(manager.list()).toEqual([]);
+	});
+
+	it("ending one main session keeps another session's shared file and the common directory", async () => {
+		const root = temporaryDirectory();
+		const first = createManager(root, { parentSessionId: "parent-a" });
+		const second = createManager(root, { parentSessionId: "parent-b" });
+		await first.initialize();
+		await second.initialize();
+		const firstRun = await first.start(definition, { task: "first", mode: "foreground" });
+		await firstRun.completion;
+		const secondRun = await second.start(definition, { task: "second", mode: "foreground" });
+		await secondRun.completion;
+
+		await first.destroy();
+
+		expect(fs.existsSync(sharedFile(root, "parent-a"))).toBe(true);
+		expect(fs.existsSync(sharedFile(root, "parent-b"))).toBe(true);
+		expect(fs.existsSync(path.join(stateRoot(root), "shared"))).toBe(true);
+		expect(latestAgentLines(sharedLines(root, "parent-a")).get(firstRun.record.agentId)?.status).toBe("completed");
+		expect(latestAgentLines(sharedLines(root, "parent-b")).get(secondRun.record.agentId)?.status).toBe("completed");
+
+		const thirdRun = await second.start(definition, { task: "third", mode: "foreground" });
+		await thirdRun.completion;
+		expect(latestAgentLines(sharedLines(root, "parent-b")).get(thirdRun.record.agentId)?.status).toBe("completed");
+		await second.destroy();
 	});
 
 	it("keeps the worker pool snapshot on destroy", async () => {

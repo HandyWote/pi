@@ -33,6 +33,8 @@ export const SHARED_HELP_TEXT = [
 	"with seq = the largest note seq in this file + 1, to = the recipient's agentId, this file's parent session id, or \"all\".",
 	"Notes are delivered live-only: a running agent receives the note during its current turn; notes to agents that are not running are never replayed at startup - the main session is told instead.",
 	"Missed notes stay in this file, so any agent can read them directly.",
+	'To change the maximum concurrent subagents for this session, the main session may append: {"type":"concurrency","value":N,"from":"<parentSessionId>"} with N a positive integer.',
+	"Child sessions must not append concurrency lines; only lines from the main session are applied.",
 ].join(" ");
 
 export interface HelpLine {
@@ -105,7 +107,13 @@ export interface NoteLine {
 	timestamp: string;
 }
 
-export type SharedLine = HelpLine | SessionLine | AgentLine | NoteLine;
+export interface ConcurrencyLine {
+	type: "concurrency";
+	value: number;
+	from: string;
+}
+
+export type SharedLine = HelpLine | SessionLine | AgentLine | NoteLine | ConcurrencyLine;
 
 /** Caller-supplied half of a note: `seq` and `timestamp` are assigned on append. */
 export interface NoteDraft {
@@ -455,6 +463,13 @@ function parseAgentLine(value: Record<string, unknown>): AgentLine | null {
 	};
 }
 
+function parseConcurrencyLine(value: Record<string, unknown>): ConcurrencyLine | null {
+	const { value: limit, from } = value;
+	if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return null;
+	if (typeof from !== "string" || !from.trim()) return null;
+	return { type: "concurrency", value: limit, from };
+}
+
 function parseNoteLine(value: Record<string, unknown>): NoteLine | null {
 	const { seq, to, from, text, timestamp } = value;
 	if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) return null;
@@ -484,6 +499,8 @@ export function parseSharedLine(line: string): SharedLine | null {
 			return parseAgentLine(parsed);
 		case "note":
 			return parseNoteLine(parsed);
+		case "concurrency":
+			return parseConcurrencyLine(parsed);
 		default:
 			return null;
 	}
@@ -514,6 +531,15 @@ export function latestAgentLines(lines: readonly SharedLine[]): Map<string, Agen
 	const latest = new Map<string, AgentLine>();
 	for (const line of lines) {
 		if (line.type === "agent") latest.set(line.agentId, line);
+	}
+	return latest;
+}
+
+/** Latest concurrency line appended by the given parent session, if any. */
+export function latestConcurrency(lines: readonly SharedLine[], parentSessionId: string): ConcurrencyLine | undefined {
+	let latest: ConcurrencyLine | undefined;
+	for (const line of lines) {
+		if (line.type === "concurrency" && line.from === parentSessionId) latest = line;
 	}
 	return latest;
 }

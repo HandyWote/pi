@@ -129,11 +129,6 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 				// not replay old messages.
 				startAtEnd: true,
 				consume: (line) => {
-					if (line.type === "concurrency") {
-						if (line.from !== parentSessionId) return false;
-						manager?.setConcurrency(line.value);
-						return true;
-					}
 					const note = noteOf(line);
 					if (!note) return false;
 					if (note.from === parentSessionId) return false;

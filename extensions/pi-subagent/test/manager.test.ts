@@ -464,39 +464,6 @@ describe("AgentManager", () => {
 		expect(notes.map((note) => note.seq)).toEqual([1, 2, 3, 4, 5]);
 	});
 
-	it("restores concurrency from the shared file and applies it to later scheduling", async () => {
-		const root = temporaryDirectory();
-		const filePath = sharedFile(root);
-		ensureSharedFile(filePath, { type: "session", parentSessionId: "parent-1" });
-		appendLine(filePath, { type: "concurrency", value: 3, from: "parent-1" });
-		appendLine(filePath, { type: "concurrency", value: 9, from: "agent-child" });
-		const manager = createManager(root, { concurrency: 1 });
-		await manager.initialize();
-
-		expect(manager.getConcurrency()).toBe(3);
-	});
-
-	it("raises concurrency at runtime and drains queued agents", async () => {
-		const root = temporaryDirectory();
-		const manager = createManager(root, { concurrency: 1 });
-		await manager.initialize();
-		const starts = await Promise.all(
-			Array.from({ length: 3 }, (_, index) =>
-				manager.start(definition, { task: `delay:150 count:${index}`, mode: "background" }),
-			),
-		);
-		for (let attempt = 0; attempt < 200 && manager.getActiveCount() !== 1; attempt++)
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		expect(manager.getActiveCount()).toBe(1);
-
-		manager.setConcurrency(3);
-		for (let attempt = 0; attempt < 200 && manager.getActiveCount() !== 3; attempt++)
-			await new Promise((resolve) => setTimeout(resolve, 5));
-		expect(manager.getActiveCount()).toBe(3);
-		await Promise.all(starts.map((start) => start.completion));
-		expect(() => manager.setConcurrency(0)).toThrow("Invalid subagent concurrency");
-	});
-
 	it("leaves one pointer note per background agent and none for foreground agents", async () => {
 		const root = temporaryDirectory();
 		const manager = createManager(root);

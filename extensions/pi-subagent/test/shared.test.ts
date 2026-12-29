@@ -8,7 +8,6 @@ import {
 	appendNoteLine,
 	ensureSharedFile,
 	latestAgentLines,
-	latestConcurrency,
 	maxNoteSeq,
 	type NoteLine,
 	notesFromLines,
@@ -78,8 +77,7 @@ function agentLine(agentId: string, status: AgentLine["status"], overrides: Part
 
 afterEach(() => {
 	for (const watcher of watchers.splice(0)) watcher.stop();
-	for (const dir of tempRoots.splice(0))
-		fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 	vi.useRealTimers();
 });
 
@@ -110,13 +108,12 @@ describe("shared file path and creation", () => {
 });
 
 describe("line parsing", () => {
-	it("parses all line types and rejects malformed ones", () => {
+	it("parses all four line types and rejects malformed ones", () => {
 		const valid: SharedLine[] = [
 			{ type: "help", text: "hi" },
 			{ type: "session", parentSessionId: "s1", parentSessionFile: "/tmp/a.jsonl" },
 			agentLine("agent-1", "queued"),
 			{ type: "note", seq: 1, to: "agent-1", from: "s1", text: "go", timestamp: "2024-01-01T00:00:00.000Z" },
-			{ type: "concurrency", value: 4, from: "s1" },
 		];
 		for (const line of valid) {
 			expect(parseSharedLine(JSON.stringify(line))).toEqual(line);
@@ -136,22 +133,6 @@ describe("line parsing", () => {
 		expect(
 			parseSharedLine(JSON.stringify({ type: "note", seq: 1.5, to: "a", from: "b", text: "x", timestamp: "now" })),
 		).toBeNull();
-		// Concurrency must be a positive integer with a non-empty sender.
-		expect(parseSharedLine(JSON.stringify({ type: "concurrency", value: 0, from: "s1" }))).toBeNull();
-		expect(parseSharedLine(JSON.stringify({ type: "concurrency", value: 1.5, from: "s1" }))).toBeNull();
-		expect(parseSharedLine(JSON.stringify({ type: "concurrency", value: 2, from: "" }))).toBeNull();
-	});
-});
-
-describe("concurrency lines", () => {
-	it("uses the latest value appended by the parent session and ignores child sessions", () => {
-		const lines: SharedLine[] = [
-			{ type: "concurrency", value: 2, from: "parent-1" },
-			{ type: "concurrency", value: 9, from: "agent-1" },
-			{ type: "concurrency", value: 5, from: "parent-1" },
-		];
-		expect(latestConcurrency(lines, "parent-1")).toEqual({ type: "concurrency", value: 5, from: "parent-1" });
-		expect(latestConcurrency(lines, "other")).toBeUndefined();
 	});
 });
 

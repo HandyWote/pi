@@ -10,7 +10,6 @@ import { createPiSubagent } from "../src/index.ts";
 import { AgentManager } from "../src/manager.ts";
 import type { AgentToolDetails } from "../src/render.ts";
 import {
-	appendLine,
 	appendNoteLine,
 	latestAgentLines,
 	NOTE_CUSTOM_TYPE,
@@ -27,8 +26,7 @@ const extraRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
-	for (const root of extraRoots.splice(0))
-		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 async function waitForTerminal(manager: AgentManager, agentId: string): Promise<void> {
@@ -567,43 +565,6 @@ describe("pi-subagent extension", () => {
 				path.join(extraRoots[0]!, "worktrees", record.agentId, "packages", "worker"),
 			);
 		}
-	});
-
-	it("applies concurrency lines from the main session and ignores child sessions", async () => {
-		let stateRoot = "";
-		let manager: AgentManager | undefined;
-		const harness = await createHarness({
-			extensionFactories: [
-				{
-					name: "pi-subagent",
-					factory: createPiSubagent({
-						createManager: (options) => {
-							manager = new AgentManager({
-								...options,
-								rootDir: stateRoot,
-								parentSessionId: "e2e-parent",
-								concurrency: 1,
-								invocation: { command: process.execPath, prefixArgs: [fakePiPath] },
-								killGraceMs: 40,
-							});
-							return manager;
-						},
-					}),
-				},
-			],
-		});
-		harnesses.push(harness);
-		stateRoot = path.join(harness.tempDir, "subagent-state");
-		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
-		await harness.session.bindExtensions({});
-		const filePath = sharedFilePath(stateRoot, "e2e-parent");
-
-		appendLine(filePath, { type: "concurrency", value: 9, from: "agent-child" });
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(manager?.getConcurrency()).toBe(1);
-
-		appendLine(filePath, { type: "concurrency", value: 2, from: "e2e-parent" });
-		await vi.waitFor(() => expect(manager?.getConcurrency()).toBe(2), { timeout: 5000, interval: 10 });
 	});
 
 	it("injects notes addressed to the main session and ignores other recipients", async () => {

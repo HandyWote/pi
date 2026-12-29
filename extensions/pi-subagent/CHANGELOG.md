@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `concurrency` shared-file line type so the main session can persist and change the session's maximum concurrent subagents at runtime. Only lines whose `from` matches the main session ID are applied; child-session lines are ignored. A persisted value overrides `--subagent-concurrency` on initialize.
+
+### Changed
+
+- Removed the hard maximum of 8 concurrent subagents. `--subagent-concurrency` sets the initial limit, and the session limit can be raised or lowered at runtime; raising it immediately drains queued agents while lowering it leaves running agents alone.
+
 ## [1.0.2] - 2026-12-28
 
 ### Fixed

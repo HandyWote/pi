@@ -8,6 +8,7 @@ import {
 	type AgentLine,
 	appendNoteLine,
 	latestAgentLines,
+	latestConcurrency,
 	type ParentProcessIdentity,
 	readSharedLines,
 	type SharedLine,
@@ -27,7 +28,6 @@ import {
 } from "./types.ts";
 import { WorktreeService } from "./worktree.ts";
 
-const MAX_CONCURRENCY = 8;
 const SUBAGENT_COMMAND_ENV = "PI_SUBAGENT_COMMAND";
 const SUBAGENT_PREFIX_ARGS_ENV = "PI_SUBAGENT_PREFIX_ARGS";
 /** State root handed to child sessions; the parent injects it at spawn. */
@@ -373,7 +373,7 @@ export class AgentManager {
 	/** Shared file path handed to agents as the one pointer they need. */
 	readonly sharedFilePath: string;
 	private readonly options: AgentManagerOptions;
-	private readonly concurrency: number;
+	private concurrency: number;
 	private readonly invocation: PiInvocation;
 	private readonly killGraceMs: number;
 	private readonly processIdentityProbe: (pid: number) => Promise<string | undefined>;
@@ -390,7 +390,8 @@ export class AgentManager {
 		this.options = options;
 		this.rootDir = options.rootDir;
 		this.parentSessionId = options.parentSessionId;
-		this.concurrency = Math.max(1, Math.min(options.concurrency ?? 4, MAX_CONCURRENCY));
+		const initialConcurrency = options.concurrency ?? 4;
+		this.concurrency = Number.isSafeInteger(initialConcurrency) && initialConcurrency >= 1 ? initialConcurrency : 4;
 		this.invocation = options.invocation ?? getPiInvocation();
 		this.killGraceMs = options.killGraceMs ?? 5000;
 		this.processIdentityProbe = options.processIdentityProbe ?? defaultProcessIdentityProbe;
@@ -422,6 +423,8 @@ export class AgentManager {
 			parentToken === undefined ? undefined : { pid: process.pid, processStartToken: parentToken },
 		);
 		await this.store.load();
+		const persistedConcurrency = latestConcurrency(readSharedLines(this.sharedFilePath), this.parentSessionId);
+		if (persistedConcurrency) this.concurrency = persistedConcurrency.value;
 		const records = this.store.list();
 		// Interrupted records left by a graceful `shutdown()` (e.g. extension reload)
 		// are kept for `/agents` history and resume; only live leftovers mean the
@@ -449,6 +452,16 @@ export class AgentManager {
 
 	getActiveCount(): number {
 		return this.active.size;
+	}
+
+	getConcurrency(): number {
+		return this.concurrency;
+	}
+
+	setConcurrency(value: number): void {
+		if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid subagent concurrency: ${String(value)}`);
+		this.concurrency = value;
+		this.drain();
 	}
 
 	subscribe(listener: (event: AgentLifecycleEvent) => void): () => void {

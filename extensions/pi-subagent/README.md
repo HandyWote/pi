@@ -20,7 +20,7 @@ flowchart LR
   S -. watcher injects notes .-> A
 ```
 
-- Tools: `agent_start`, `agent_note`, `agent_stop`, `agent_resume`
+- Tools: `agent_start`, `agent_note`, `agent_concurrency` (main session only), `agent_stop`, `agent_resume`
 - Command: `/agents`
 - Command: `/swarm`
 - Flag: `--subagent-concurrency` (initial session limit, default `4`)
@@ -126,7 +126,7 @@ flowchart LR
 - `note`: `{seq, to, from, text, timestamp}`
 - `concurrency`: `{value, from}`; latest value from the main session sets the session limit
 - No lock; append-only; trailing incomplete lines are ignored
-- Preamble is created lazily with the first agent line
+- Preamble is created lazily with the first agent or concurrency line
 - Child session files live in the parent's pi session directory
 
 ## Cleanup and Recovery
@@ -160,7 +160,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-  M[Main session appends concurrency line] --> S[(shared JSONL)]
+  M[Main session calls agent_concurrency or appends line] --> S[(shared JSONL)]
   S --> W[Parent watcher]
   W -->|from matches main session| L[Update session limit]
   L --> D[Drain queued agents when limit rises]
@@ -171,7 +171,7 @@ flowchart LR
 - `--subagent-concurrency` sets the initial value
 - Persisted in the shared file; an existing value overrides the flag on initialize
 - Only lines whose `from` equals the main session ID are applied
-- Child sessions cannot change the limit
+- The `agent_concurrency` tool is not registered in child sessions; lines from child sessions are ignored
 - Lowering the limit never stops running agents
 - Raising the limit immediately starts queued agents
 

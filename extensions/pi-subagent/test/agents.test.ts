@@ -8,7 +8,8 @@ import { resolveBuiltInAgentTools } from "../src/built-in-agents.ts";
 const tempRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
-	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const dir of tempRoots.splice(0))
+		fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("discoverAgents", () => {
@@ -130,6 +131,7 @@ describe("discoverAgents", () => {
 				"todo_update",
 				"agent_start",
 				"agent_note",
+				"agent_concurrency",
 			]).tools,
 		).toEqual(["read", "write", "todo_update", "agent_note"]);
 	});

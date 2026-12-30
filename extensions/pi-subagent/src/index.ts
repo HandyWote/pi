@@ -298,7 +298,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 		});
 
 		pi.registerFlag("subagent-concurrency", {
-			description: "Maximum concurrent local subagents (1-8)",
+			description: "Initial maximum concurrent local subagents (default 4)",
 			type: "string",
 			default: "4",
 		});

@@ -109,7 +109,9 @@ describe("pi-subagent extension", () => {
 		await harness.session.bindExtensions({ uiContext: ui, mode: "tui" });
 
 		const toolNames = harness.session.getAllTools().map((tool) => tool.name);
-		expect(toolNames).toEqual(expect.arrayContaining(["agent_start", "agent_note", "agent_stop", "agent_resume"]));
+		expect(toolNames).toEqual(
+			expect.arrayContaining(["agent_start", "agent_note", "agent_concurrency", "agent_stop", "agent_resume"]),
+		);
 		expect(toolNames).not.toContain("agent_list");
 		expect(toolNames).not.toContain("agent_output");
 		expect(harness.session.extensionRunner.getRegisteredCommands().map((command) => command.name)).toContain(

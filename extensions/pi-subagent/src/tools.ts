@@ -43,6 +43,9 @@ const NoteParams = Type.Object({
 	to: Type.String(),
 	text: Type.String(),
 });
+const ConcurrencyParams = Type.Object({
+	value: Type.Integer({ minimum: 1, description: "Maximum concurrent subagents for this session" }),
+});
 const ResumeParams = Type.Object({
 	agentId: Type.String(),
 	prompt: Type.String(),
@@ -126,7 +129,34 @@ function availableAgentNames(definitions: readonly AgentDefinition[]): string {
 	return definitions.length > 0 ? definitions.map((definition) => definition.name).join(", ") : "none";
 }
 
+function registerAgentConcurrencyTool(pi: ExtensionAPI, getManager: () => AgentManager | undefined): void {
+	pi.registerTool({
+		name: "agent_concurrency",
+		label: "Agent Concurrency",
+		description:
+			"Set the maximum number of concurrent subagents for this session. Raising it immediately starts queued agents; lowering it leaves running agents alone. Main session only.",
+		parameters: ConcurrencyParams,
+		async execute(_toolCallId, params) {
+			try {
+				if (readAgentContext()) throw new Error("Only the main session can change subagent concurrency");
+				const manager = requireManager(getManager);
+				manager.setConcurrency(params.value);
+				manager.store.appendConcurrency(params.value, manager.parentSessionId);
+				const queued = manager.list().filter((record) => record.status === "queued").length;
+				return textResult(
+					`Subagent concurrency set to ${manager.getConcurrency()} (${manager.getActiveCount()} running, ${queued} queued)`,
+					{ operation: "concurrency", records: [] },
+				);
+			} catch (error: unknown) {
+				const message = error instanceof Error ? error.message : String(error);
+				return textResult(message, { operation: "concurrency", records: [], error: message }, true);
+			}
+		},
+	});
+}
+
 export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentManager | undefined): void {
+	const isChildSession = readAgentContext() !== undefined;
 	pi.registerTool({
 		name: "agent_start",
 		label: "Agent",
@@ -293,6 +323,8 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 			}
 		},
 	});
+
+	if (!isChildSession) registerAgentConcurrencyTool(pi, getManager);
 
 	pi.registerTool({
 		name: "agent_stop",

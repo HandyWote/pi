@@ -33,7 +33,7 @@ export const SHARED_HELP_TEXT = [
 	"with seq = the largest note seq in this file + 1, to = the recipient's agentId, this file's parent session id, or \"all\".",
 	"Notes are delivered live-only: a running agent receives the note during its current turn; notes to agents that are not running are never replayed at startup - the main session is told instead.",
 	"Missed notes stay in this file, so any agent can read them directly.",
-	'To change the maximum concurrent subagents for this session, the main session may append: {"type":"concurrency","value":N,"from":"<parentSessionId>"} with N a positive integer.',
+	'To change the maximum concurrent subagents for this session, the main session can use the agent_concurrency tool, or append: {"type":"concurrency","value":N,"from":"<parentSessionId>"} with N a positive integer.',
 	"Child sessions must not append concurrency lines; only lines from the main session are applied.",
 ].join(" ");
 
@@ -267,9 +267,9 @@ export class SharedStore {
 
 	/**
 	 * Remember the session identity for the preamble. The file itself is
-	 * created lazily on the first agent line: subagent sessions load this
-	 * extension too, and eagerly creating a shared file for every one of them
-	 * would seed `shared/` with two-line stubs that only the 7-day sweep
+	 * created lazily on the first agent or concurrency line: subagent sessions
+	 * load this extension too, and eagerly creating a shared file for every one
+	 * of them would seed `shared/` with two-line stubs that only the 7-day sweep
 	 * would collect.
 	 */
 	initialize(identity?: ParentProcessIdentity): void {
@@ -287,6 +287,12 @@ export class SharedStore {
 			parentProcess: this.identity,
 		});
 		this.preamblePending = false;
+	}
+
+	/** Persist a main-session concurrency line, creating the preamble on first write. */
+	appendConcurrency(value: number, from: string): void {
+		this.ensurePreamble();
+		appendLine(this.filePath, { type: "concurrency", value, from });
 	}
 
 	/** Restore current records from the file: latest agent line per agentId. */

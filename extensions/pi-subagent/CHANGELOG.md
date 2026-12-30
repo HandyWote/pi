@@ -10,6 +10,7 @@
 ### Changed
 
 - Removed the hard maximum of 8 concurrent subagents. `--subagent-concurrency` sets the initial limit, and the session limit can be raised or lowered at runtime; raising it immediately drains queued agents while lowering it leaves running agents alone.
+- Renamed the `agent_start` tool to `agent_spawn` and removed the model-facing `agent_resume` tool. A note addressed to a terminal agent with a durable child session now wakes it in the background and uses the note as its new prompt; multiple pending notes are coalesced. Notes to queued agents merge into their pending launch prompt, while undeliverable notes fall back to a parent advisory. `agent_stop` now returns the standard agent pointer.
 
 ## [1.0.2] - 2026-12-28
 

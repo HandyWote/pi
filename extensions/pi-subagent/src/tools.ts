@@ -46,11 +46,6 @@ const NoteParams = Type.Object({
 const ConcurrencyParams = Type.Object({
 	value: Type.Integer({ minimum: 1, description: "Maximum concurrent subagents for this session" }),
 });
-const ResumeParams = Type.Object({
-	agentId: Type.String(),
-	prompt: Type.String(),
-	mode: Type.Optional(AgentModeSchema),
-});
 
 type ToolResult = AgentToolResult<AgentToolDetails> & { isError?: boolean };
 
@@ -134,7 +129,7 @@ function registerAgentConcurrencyTool(pi: ExtensionAPI, getManager: () => AgentM
 		name: "agent_concurrency",
 		label: "Agent Concurrency",
 		description:
-			"Set the maximum number of concurrent subagents for this session. Raising it immediately starts queued agents; lowering it leaves running agents alone. Main session only.",
+			"Set the maximum number of concurrent subagents for this session. Raising it immediately starts queued agents; lowering it leaves running agents alone.",
 		parameters: ConcurrencyParams,
 		async execute(_toolCallId, params) {
 			try {
@@ -158,13 +153,13 @@ function registerAgentConcurrencyTool(pi: ExtensionAPI, getManager: () => AgentM
 export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentManager | undefined): void {
 	const isChildSession = readAgentContext() !== undefined;
 	pi.registerTool({
-		name: "agent_start",
+		name: "agent_spawn",
 		label: "Agent",
 		description:
-			"Start one or more independent subagents and return a pointer to the session's shared file. Background mode returns stable agent IDs immediately; completion arrives as a note in that file.",
+			"Spawn one or more independent subagents and return a pointer to the session's shared file. Background mode returns stable agent IDs immediately; completion arrives as a note in that file.",
 		promptSnippet: "Delegate independent implementation or investigation work to persistent subagents",
 		promptGuidelines: [
-			"When two or more ready tasks are independent and have clear file ownership, claim each Todo first, then launch them in one agent_start batch with mode=background and pass each claim's metadata unchanged.",
+			"When two or more ready tasks are independent and have clear file ownership, claim each Todo first, then launch them in one agent_spawn batch with mode=background and pass each claim's metadata unchanged.",
 			"Delegate broad read-only investigation, independent verification, or context-heavy work; keep small edits, tightly ordered work, shared-file changes, and decisions requiring frequent coordination in the main session.",
 			"Use built-in worker for implementation, verification, and claimed Todo work. Use built-in explore only for unbound read-only investigation.",
 			"A background completion arrives as a note in the shared file pointing at the agent's session file; read that file or the shared file when you need details. Process completion does not imply Todo completion.",
@@ -295,8 +290,8 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		label: "Agent Note",
 		description:
 			"Write one note line to the session's shared file: a message to another agent, to the parent session, or to all agents. " +
-			"Delivery is live-only: a running agent receives the note during its current turn; a note to a queued, completed, failed, stopped or interrupted agent is not delivered to it - the main session is told instead and decides whether to resume that agent with your message in the resume prompt. " +
-			"Every note stays in the shared file, so an agent that wants missed notes can read the file directly.",
+			"A running agent receives the note during its current turn; a queued agent receives it in its pending prompt; a note to a terminal agent with a durable child session wakes it in the background and uses the note as its new prompt. " +
+			"Every note stays in the shared file, so any agent can read it directly.",
 		parameters: NoteParams,
 		async execute(_toolCallId, params) {
 			try {
@@ -333,8 +328,9 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		parameters: AgentIdParams,
 		async execute(_toolCallId, params) {
 			try {
-				const record = await requireManager(getManager).stop(params.agentId);
-				return textResult(`Stopped ${record.agentId}`, { operation: "stop", records: [record] });
+				const manager = requireManager(getManager);
+				const record = await manager.stop(params.agentId);
+				return textResult(pointerText(record, manager), { operation: "stop", records: [record] });
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
 				return textResult(message, { operation: "stop", records: [], error: message }, true);
@@ -342,49 +338,6 @@ export function registerAgentTools(pi: ExtensionAPI, getManager: () => AgentMana
 		},
 		renderResult(result, options, theme) {
 			return renderAgentResult(result.details, options, theme);
-		},
-	});
-
-	pi.registerTool({
-		name: "agent_resume",
-		label: "Agent Resume",
-		description: "Explicitly resume a terminal agent with new instructions, keeping its stable ID and child session.",
-		parameters: ResumeParams,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			try {
-				throwIfAborted(signal);
-				if (!params.prompt.trim()) throw new Error("Resume prompt cannot be empty");
-				const manager = requireManager(getManager);
-				const current = manager.get(params.agentId);
-				if (!current) throw new Error(`Unknown agent: ${params.agentId}`);
-				const alreadyCompleted = current.status === "completed";
-				const completionNote = alreadyCompleted
-					? `Agent ${params.agentId} is already completed. Resume starts a new run with new instructions - only call it if follow-up work is needed.\n`
-					: "";
-				await approveProjectAgents([current.definition], ctx);
-				throwIfAborted(signal);
-				const started = await manager.resume(params.agentId, params.prompt, params.mode, signal);
-				throwIfAborted(signal);
-				if ((params.mode ?? started.record.mode) === "background") {
-					started.detachAbort();
-					return textResult(`${completionNote}Resumed ${started.record.agentId} in background`, {
-						operation: "resume",
-						records: [started.record],
-					});
-				}
-				const record = await started.completion;
-				return textResult(
-					completionNote + pointerText(record, manager),
-					{ operation: "resume", records: [record] },
-					record.status !== "completed",
-				);
-			} catch (error: unknown) {
-				const message = error instanceof Error ? error.message : String(error);
-				return textResult(message, { operation: "resume", records: [], error: message }, true);
-			}
-		},
-		renderResult(result, options, theme) {
-			return renderAgentResult(result.details as AgentToolDetails | undefined, options, theme);
 		},
 	});
 }

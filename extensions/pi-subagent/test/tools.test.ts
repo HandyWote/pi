@@ -93,11 +93,11 @@ describe("agent tools", () => {
 	it("exposes concrete delegation guidance in the system prompt", () => {
 		const definitions = registeredTools(() => undefined);
 
-		const start = definitions.find((definition) => definition.name === "agent_start");
+		const start = definitions.find((definition) => definition.name === "agent_spawn");
 		expect(start?.promptSnippet).toContain("Delegate independent");
 		expect(start?.promptGuidelines).toEqual(
 			expect.arrayContaining([
-				expect.stringContaining("one agent_start batch"),
+				expect.stringContaining("one agent_spawn batch"),
 				expect.stringContaining("built-in worker"),
 				expect.stringContaining("Process completion does not imply Todo completion"),
 			]),
@@ -109,7 +109,7 @@ describe("agent tools", () => {
 	it("retires agent_list and agent_output and registers the note tool", () => {
 		const names = registeredTools(() => undefined).map((definition) => definition.name);
 
-		expect(names).toEqual(["agent_start", "agent_note", "agent_concurrency", "agent_stop", "agent_resume"]);
+		expect(names).toEqual(["agent_spawn", "agent_note", "agent_concurrency", "agent_stop"]);
 	});
 
 	it("does not register agent_concurrency in child sessions", () => {
@@ -123,7 +123,8 @@ describe("agent tools", () => {
 
 		const names = registeredTools(() => undefined).map((definition) => definition.name);
 		expect(names).not.toContain("agent_concurrency");
-		expect(names).toContain("agent_note");
+		expect(names).not.toContain("agent_resume");
+		expect(names).toEqual(["agent_spawn", "agent_note", "agent_stop"]);
 	});
 
 	it("sets concurrency, persists a concurrency line, and rejects invalid values", async () => {

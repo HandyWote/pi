@@ -99,7 +99,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 			injectNotes(text);
 		};
 
-		/** Debounce near-simultaneous notes (batch completions, dead letters) into one injection. */
+		/** Debounce near-simultaneous notes (batch completions, fallback advisories) into one injection. */
 		const scheduleParentNoteFlush = () => {
 			if (parentNoteTimer !== undefined) clearTimeout(parentNoteTimer);
 			parentNoteTimer = setTimeout(flushParentNotes, notificationDebounceMs);
@@ -136,23 +136,20 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 					}
 					const note = noteOf(line);
 					if (!note) return false;
-					if (note.from === parentSessionId) return false;
 					if (note.to === parentSessionId || note.to === "all") {
+						if (note.from === parentSessionId) return false;
 						parentNoteBatch.push(note.text);
 						scheduleParentNoteFlush();
 						return true;
 					}
-					// Addressed to one of this session's agents. A running agent gets
-					// the note from its own watcher, so the parent stays out of the way;
-					// anything not running can never act on it, and notes are never
-					// replayed at agent startup, so the parent is told instead and
-					// decides (resume with the content, or ignore).
-					const record = manager?.get(note.to);
-					if (!record || record.status === "running") return false;
-					parentNoteBatch.push(
-						`Note ${note.seq} from ${note.from} is waiting for ${record.status} agent ${note.to}: ${note.text}`,
-					);
-					scheduleParentNoteFlush();
+					// Notes addressed to an agent: running agents receive them from
+					// their own watcher; queued and terminal agents are handled here.
+					if (!manager || note.from === note.to) return false;
+					if (manager.get(note.to)?.status === "running") return false;
+					manager.receiveNote(note, (message) => {
+						parentNoteBatch.push(message);
+						scheduleParentNoteFlush();
+					});
 					return true;
 				},
 				onLost: (error) => {
@@ -164,13 +161,13 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 
 		/**
 		 * Child sessions watch the parent session's shared file from the END:
-		 * notes are a live-only channel between running processes, and replaying
-		 * history at startup would re-deliver notes an earlier run already
-		 * consumed and race the launch prompt (which once crashed resume with
-		 * "Agent is already processing"). Anything written while this agent was
-		 * not running stays in the file - readable on demand - and is surfaced
-		 * to the parent as a dead-letter advisory instead. Injection is immediate
-		 * here - child sessions are short-lived, so debouncing only adds latency.
+		 * replaying history at startup would re-deliver notes an earlier run
+		 * already consumed and race the launch prompt (which once crashed resume
+		 * with "Agent is already processing"). The parent watcher handles notes
+		 * for queued or terminal agents (merge into the pending prompt or wake in
+		 * the background); this watcher only injects live notes. Injection is
+		 * immediate here - child sessions are short-lived, so debouncing only
+		 * adds latency.
 		 */
 		const startChildNotes = () => {
 			const rootDir = process.env[SUBAGENT_ROOT_DIR_ENV]?.trim();
@@ -254,6 +251,7 @@ export function createPiSubagent(options: PiSubagentExtensionOptions = {}): Exte
 				// launch a child while it still resolves in the global registry.
 				availableModels: () =>
 					new Set(currentContext?.modelRegistry.getAvailable().map((model) => `${model.provider}/${model.id}`)),
+				isProjectTrusted: () => currentContext?.isProjectTrusted() ?? false,
 				onLifecycle: (event: AgentLifecycleEvent) => {
 					pi.events.emit(AGENT_PROTOCOL_CHANNEL, event);
 					updateStatus();

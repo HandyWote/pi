@@ -118,10 +118,10 @@ describe("discoverAgents", () => {
 		const explore = agents.find((agent) => agent.name === "explore")!;
 
 		expect(worker.source).toBe("user");
-		expect(resolveBuiltInAgentTools(worker, ["read", "write", "agent_start"])).toMatchObject({
+		expect(resolveBuiltInAgentTools(worker, ["read", "write", "agent_spawn"])).toMatchObject({
 			tools: ["read"],
 		});
-		expect(resolveBuiltInAgentTools(explore, ["write", "grep", "read", "agent_start", "find"])).toMatchObject({
+		expect(resolveBuiltInAgentTools(explore, ["write", "grep", "read", "agent_spawn", "find"])).toMatchObject({
 			tools: ["grep", "read", "find"],
 		});
 		expect(
@@ -129,7 +129,7 @@ describe("discoverAgents", () => {
 				"read",
 				"write",
 				"todo_update",
-				"agent_start",
+				"agent_spawn",
 				"agent_note",
 				"agent_concurrency",
 			]).tools,

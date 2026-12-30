@@ -37,7 +37,8 @@ afterEach(async () => {
 	delete process.env.PI_AGENT_CONTEXT;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
 	await new Promise((resolve) => setTimeout(resolve, 100));
-	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of extraRoots.splice(0))
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 function temporaryRoot(prefix: string): string {
@@ -174,7 +175,7 @@ async function claim(harness: Harness, id: string): Promise<ClaimDetails> {
 }
 
 async function startAgent(harness: Harness, task: string, metadata: Record<string, string>) {
-	const result = await requireTool(harness, "agent_start").execute(`start-${task}`, {
+	const result = await requireTool(harness, "agent_spawn").execute(`start-${task}`, {
 		agent: "worker",
 		task,
 		mode: "background",
@@ -255,17 +256,16 @@ describe("pi-todo and pi-subagent integration", () => {
 			await waitForReleasedTask(harness, "F");
 
 			const replacementClaim = await claim(harness, "F");
-			const resumeResult = await requireTool(harness, "agent_resume").execute("resume-F", {
-				agentId: failedAgent.agentId,
-				prompt: "ignore-term delay:10000",
-				mode: "background",
+			await requireTool(harness, "agent_note").execute("resume-F", {
+				to: failedAgent.agentId,
+				text: "ignore-term delay:10000",
 			});
-			const replacementAgent = (resumeResult.details as AgentToolDetails).records[0];
+			await waitForAgent(managers[0]!, failedAgent.agentId, "running");
+			const replacementAgent = managers[0]!.get(failedAgent.agentId);
 			if (!replacementAgent) throw new Error("Agent did not resume");
 			expect(replacementAgent.agentId).toBe(failedAgent.agentId);
 			expect(replacementAgent.runId).not.toBe(failedAgent.runId);
 			expect(replacementAgent.metadata).toEqual(replacementClaim.metadata);
-			await waitForAgent(managers[0]!, replacementAgent.agentId, "running");
 			await waitForTask(harness, "F", { status: "in_progress", owner: replacementAgent.agentId });
 			const failedEvent = terminalEvents.find((event) => event.agentId === failedAgent.agentId);
 			if (!failedEvent) throw new Error("Missing failed lifecycle event");
@@ -312,7 +312,7 @@ describe("pi-todo and pi-subagent integration", () => {
 				observed.push(value as AgentLifecycleEvent);
 		});
 		const activeClaim = await claim(harness, "R");
-		const execution = requireTool(harness, "agent_start").execute("start-R", {
+		const execution = requireTool(harness, "agent_spawn").execute("start-R", {
 			agent: "worker",
 			task: "ignore-term delay:10000",
 			mode: "foreground",
@@ -367,7 +367,7 @@ describe("pi-todo and pi-subagent integration", () => {
 		});
 		harnesses.push(todoHarness);
 		await todoHarness.session.bindExtensions({});
-		expect(todoHarness.session.state.tools.some((tool) => tool.name === "agent_start")).toBe(false);
+		expect(todoHarness.session.state.tools.some((tool) => tool.name === "agent_spawn")).toBe(false);
 		await requireTool(todoHarness, "write_todo").execute("todo-only", {
 			global_direction: "Standalone Todo",
 			items: [{ id: "T", subject: "Todo only", depends_on: [] }],
@@ -397,7 +397,7 @@ describe("pi-todo and pi-subagent integration", () => {
 		installUserAgent(subagentHarness);
 		await subagentHarness.session.bindExtensions({});
 		expect(subagentHarness.session.state.tools.some((tool) => tool.name === "todo_list")).toBe(false);
-		const result = await requireTool(subagentHarness, "agent_start").execute("agent-only", {
+		const result = await requireTool(subagentHarness, "agent_spawn").execute("agent-only", {
 			agent: "worker",
 			task: "standalone",
 			mode: "foreground",

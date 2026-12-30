@@ -25,7 +25,8 @@ function temporaryDirectory(): string {
 }
 
 afterEach(() => {
-	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const dir of tempDirs.splice(0))
+		fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 /** One real-pi session entry (`type: "message"`), as written to the child session file. */
@@ -75,10 +76,10 @@ describe("summarizeToolArguments", () => {
 		expect(summarizeToolArguments("rg", JSON.stringify({ query: "async" }))).toBe("async");
 	});
 
-	it("summarizes agent_start by the agent name or task count", () => {
-		expect(summarizeToolArguments("agent_start", JSON.stringify({ agent: "worker" }))).toBe("worker");
-		expect(summarizeToolArguments("agent_start", JSON.stringify({ tasks: [{ agent: "explore" }] }))).toBe("explore");
-		expect(summarizeToolArguments("agent_start", JSON.stringify({ tasks: [{ agent: "a" }, { agent: "b" }] }))).toBe(
+	it("summarizes agent_spawn by the agent name or task count", () => {
+		expect(summarizeToolArguments("agent_spawn", JSON.stringify({ agent: "worker" }))).toBe("worker");
+		expect(summarizeToolArguments("agent_spawn", JSON.stringify({ tasks: [{ agent: "explore" }] }))).toBe("explore");
+		expect(summarizeToolArguments("agent_spawn", JSON.stringify({ tasks: [{ agent: "a" }, { agent: "b" }] }))).toBe(
 			"2 agents",
 		);
 	});

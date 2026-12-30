@@ -11,7 +11,7 @@ Persistent foreground and background subagents for pi.
 ```mermaid
 flowchart LR
   U[User] --> M[Main session]
-  M -->|agent_start / agent_stop / agent_resume| A[Subagent processes]
+  M -->|agent_spawn / agent_stop / agent_concurrency| A[Subagent processes]
   A --> C[Child session files]
   M -->|agent_note| S[(shared/parentSessionId.jsonl)]
   A -->|agent_note| S
@@ -20,7 +20,7 @@ flowchart LR
   S -. watcher injects notes .-> A
 ```
 
-- Tools: `agent_start`, `agent_note`, `agent_concurrency` (main session only), `agent_stop`, `agent_resume`
+- Tools: `agent_spawn`, `agent_note`, `agent_concurrency` (main session only), `agent_stop`
 - Command: `/agents`
 - Command: `/swarm`
 - Flag: `--subagent-concurrency` (initial session limit, default `4`)
@@ -55,7 +55,7 @@ Review the delegated change and report concrete findings.
 - `isolation`: `none` (default) or `worktree`
 - Discovery reads frontmatter only
 - Project definitions require trust; the prompt body is read and metadata revalidated before launch
-- `worker`: inherited tools except `agent_start`, `agent_stop`, `agent_resume`; `agent_note` remains available
+- `worker`: inherited tools except orchestration tools (`agent_spawn`, `agent_stop`, `agent_concurrency`); `agent_note` remains available
 - `explore`: read-only tools only; not used for claimed Todo work
 
 ## Execution and Notes
@@ -68,37 +68,39 @@ sequenceDiagram
   participant A as Subagent
   participant S as Shared file
   U->>M: request
-  M->>E: agent_start(mode=background)
+  M->>E: agent_spawn(mode=background)
   E->>S: append queued/running record
   E-->>M: agent ID + shared file path
   E->>A: spawn child pi
   A->>A: execute task
   E->>S: append terminal note
   S-->>M: watcher injects note
-  M->>M: read child session, resume, or ignore
+  M->>M: read child session or send a note
 ```
 
 - Foreground starts block until all requested agents finish
 - Background starts return stable agent IDs immediately
 - A batch contains up to eight items
 - Completion is a note with a pointer, not an inlined result
-- `agent_stop` preserves partial output
-- `agent_resume` reuses the agent ID and child session
-- Resume fails if the durable child session is missing or invalid
+- `agent_stop` preserves partial output and returns the agent pointer
+- `agent_note` continues an agent through its stable ID and child session
+- A note to a terminal agent wakes it in the background; if its durable child session is missing or invalid, the main session gets an advisory
 
 ```mermaid
 flowchart TD
   N[agent_note] --> S[(shared JSONL)]
   S -->|to running agent| A[Inject into agent turn]
   S -->|to parent session| P[Inject into parent turn]
-  S -->|to queued or terminal agent| D[Dead-letter advisory to parent]
+  S -->|to queued agent| Q[Merge into pending prompt]
+  S -->|to terminal agent| W[Wake in background]
+  S -->|undeliverable| D[Advisory to parent]
   S --> R[Any agent can read directly]
 ```
 
 - `to`: an agent ID, the parent session ID, or `all`
-- Delivery is live-only
+- `all` reaches running agents and the parent; it does not wake terminal agents
 - Notes are not replayed at agent startup
-- Unknown recipients are rejected
+- Unknown recipients are rejected by the tool; direct file notes fall back to a parent advisory
 
 ## Shared State
 

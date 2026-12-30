@@ -31,8 +31,8 @@ export const SHARED_HELP_TEXT = [
 	"The session line records the main session's own transcript path.",
 	'To send a message, append one line: {"type":"note","seq":N,"to":"...","from":"...","text":"...","timestamp":"..."}',
 	"with seq = the largest note seq in this file + 1, to = the recipient's agentId, this file's parent session id, or \"all\".",
-	"Notes are delivered live-only: a running agent receives the note during its current turn; notes to agents that are not running are never replayed at startup - the main session is told instead.",
-	"Missed notes stay in this file, so any agent can read them directly.",
+	"A running agent receives the note during its current turn; a queued agent receives it in its pending prompt; a note to a terminal agent with a durable child session wakes it in the background and uses the note as its new prompt.",
+	"Notes are never replayed at child startup. Missed notes stay in this file, so any agent can read them directly; if delivery fails, the main session is told.",
 	'To change the maximum concurrent subagents for this session, the main session can use the agent_concurrency tool, or append: {"type":"concurrency","value":N,"from":"<parentSessionId>"} with N a positive integer.',
 	"Child sessions must not append concurrency lines; only lines from the main session are applied.",
 ].join(" ");

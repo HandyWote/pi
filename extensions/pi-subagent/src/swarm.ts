@@ -41,12 +41,12 @@ const CIRCLED_DIGITS = [
  * coordinator behavior for the session (L4 orchestration guidance).
  */
 const COORDINATOR_GUIDANCE = `You are coordinating a swarm of subagents for this session. Follow these rules:
-- Dispatch independent work in one batched agent_start (multiple tool calls in a single message).
+- Dispatch independent work in one batched agent_spawn (multiple tool calls in a single message).
 - Treat subagent completion notes as internal signals: act on them; never acknowledge or thank them.
-- Continue workers with agent_resume (context reuse) instead of spawning fresh agents for follow-up work.
+- Continue existing workers with agent_note instead of spawning fresh agents; a note wakes a terminal agent in the background.
 - Synthesize findings before delegating follow-up work; do not delegate "based on your findings" follow-ups.
 - Never wait for or poll agent output; completion arrives as a note.
-- A note saying a message is waiting for a queued, completed, failed, stopped or interrupted agent is a dead-letter advisory, not new information to act on directly: decide whether to agent_resume that agent with the sender's message folded into the resume prompt, or ignore it. Never acknowledge or thank the advisory.
+- If a note cannot be delivered, treat the advisory as a fallback signal: decide whether to spawn a fresh agent or ignore it. Never acknowledge or thank the advisory.
 - A todo_update or todo_claim result starting with REJECTED means the operation was rejected - call todo_list, then retry with the current revision. Never treat a rejection as success.
 - Before delivering a final conclusion to the user, call todo_list and confirm all active tasks are completed. Do not report until the list is fully reconciled.`;
 

@@ -10,6 +10,7 @@ import {
 	appendLine,
 	ensureSharedFile,
 	latestAgentLines,
+	type NoteLine,
 	notesFromLines,
 	readSharedLines,
 	type SessionLine,
@@ -464,6 +465,39 @@ describe("AgentManager", () => {
 		expect(notes.map((note) => note.seq)).toEqual([1, 2, 3, 4, 5]);
 	});
 
+	it("restores concurrency from the shared file and applies it to later scheduling", async () => {
+		const root = temporaryDirectory();
+		const filePath = sharedFile(root);
+		ensureSharedFile(filePath, { type: "session", parentSessionId: "parent-1" });
+		appendLine(filePath, { type: "concurrency", value: 3, from: "parent-1" });
+		appendLine(filePath, { type: "concurrency", value: 9, from: "agent-child" });
+		const manager = createManager(root, { concurrency: 1 });
+		await manager.initialize();
+
+		expect(manager.getConcurrency()).toBe(3);
+	});
+
+	it("raises concurrency at runtime and drains queued agents", async () => {
+		const root = temporaryDirectory();
+		const manager = createManager(root, { concurrency: 1 });
+		await manager.initialize();
+		const starts = await Promise.all(
+			Array.from({ length: 3 }, (_, index) =>
+				manager.start(definition, { task: `delay:150 count:${index}`, mode: "background" }),
+			),
+		);
+		for (let attempt = 0; attempt < 200 && manager.getActiveCount() !== 1; attempt++)
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		expect(manager.getActiveCount()).toBe(1);
+
+		manager.setConcurrency(3);
+		for (let attempt = 0; attempt < 200 && manager.getActiveCount() !== 3; attempt++)
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		expect(manager.getActiveCount()).toBe(3);
+		await Promise.all(starts.map((start) => start.completion));
+		expect(() => manager.setConcurrency(0)).toThrow("Invalid subagent concurrency");
+	});
+
 	it("leaves one pointer note per background agent and none for foreground agents", async () => {
 		const root = temporaryDirectory();
 		const manager = createManager(root);
@@ -557,6 +591,114 @@ describe("AgentManager", () => {
 			"durable child session is unavailable",
 		);
 		expect(manager.get(completed.agentId)?.status).toBe("completed");
+	});
+
+	it("wakes a terminal agent from coalesced notes as one background run", async () => {
+		const root = temporaryDirectory();
+		const manager = createManager(root);
+		await manager.initialize();
+		const started = await manager.start(definition, { task: "fail", mode: "background" });
+		const failed = await started.completion;
+		const failures: string[] = [];
+		const note = (seq: number, text: string): NoteLine => ({
+			type: "note",
+			seq,
+			to: failed.agentId,
+			from: "parent-1",
+			text,
+			timestamp: new Date().toISOString(),
+		});
+
+		manager.receiveNote(note(1, "first follow-up"), (message) => failures.push(message));
+		manager.receiveNote(note(2, "second follow-up"), (message) => failures.push(message));
+		await vi.waitFor(() => expect(manager.get(failed.agentId)?.runId).not.toBe(failed.runId), {
+			timeout: 5000,
+		});
+		await vi.waitFor(() => expect(manager.get(failed.agentId)?.status).toBe("completed"), {
+			timeout: 5000,
+		});
+		const record = manager.get(failed.agentId)!;
+		expect(record.mode).toBe("background");
+		expect(failures).toEqual([]);
+		expect(sessionText(record)).toContain("first follow-up");
+		expect(sessionText(record)).toContain("second follow-up");
+	});
+
+	it("merges notes into a queued agent's pending prompt", async () => {
+		const root = temporaryDirectory();
+		const manager = createManager(root, { concurrency: 1 });
+		await manager.initialize();
+		const blocker = await manager.start(definition, { task: "ignore-term delay:10000", mode: "background" });
+		await waitForRunning(manager, blocker.record.agentId);
+		const queued = await manager.start(definition, { task: "delay:10 original task", mode: "background" });
+		const failures: string[] = [];
+		manager.receiveNote(
+			{
+				type: "note",
+				seq: 1,
+				to: queued.record.agentId,
+				from: "parent-1",
+				text: "queued addition",
+				timestamp: new Date().toISOString(),
+			},
+			(message) => failures.push(message),
+		);
+		manager.setConcurrency(2);
+		const completed = await queued.completion;
+		await manager.stop(blocker.record.agentId);
+
+		expect(completed.status).toBe("completed");
+		expect(failures).toEqual([]);
+		expect(sessionText(completed)).toContain("original task");
+		expect(sessionText(completed)).toContain("queued addition");
+	});
+
+	it("reports wake failures instead of restarting unusable or untrusted agents", async () => {
+		const root = temporaryDirectory();
+		const manager = createManager(root, { isProjectTrusted: () => false });
+		await manager.initialize();
+		const started = await manager.start(definition, { task: "delay:10", mode: "foreground" });
+		const completed = await started.completion;
+		if (!completed.childSessionPath) throw new Error("Expected a child session path");
+		fs.rmSync(completed.childSessionPath);
+		const missingFailures: string[] = [];
+		manager.receiveNote(
+			{
+				type: "note",
+				seq: 1,
+				to: completed.agentId,
+				from: "parent-1",
+				text: "cannot wake",
+				timestamp: new Date().toISOString(),
+			},
+			(message) => missingFailures.push(message),
+		);
+		await vi.waitFor(() => expect(missingFailures).toHaveLength(1), { timeout: 5000 });
+		expect(missingFailures[0]).toContain("durable child session is unavailable");
+		expect(manager.get(completed.agentId)?.status).toBe("completed");
+
+		const projectDefinition: AgentDefinition = {
+			...definition,
+			source: "project",
+			filePath: path.join(root, "worker.md"),
+		};
+		const projectStarted = await manager.start(projectDefinition, { task: "delay:10", mode: "background" });
+		const projectCompleted = await projectStarted.completion;
+		const trustFailures: string[] = [];
+		manager.receiveNote(
+			{
+				type: "note",
+				seq: 2,
+				to: projectCompleted.agentId,
+				from: "parent-1",
+				text: "must not wake",
+				timestamp: new Date().toISOString(),
+			},
+			(message) => trustFailures.push(message),
+		);
+		await vi.waitFor(() => expect(trustFailures).toHaveLength(1), { timeout: 5000 });
+		expect(trustFailures[0]).toContain("project is not trusted");
+		expect(manager.get(projectCompleted.agentId)?.status).toBe("completed");
 	});
 
 	it("records spawn errors as failed instead of completed", async () => {

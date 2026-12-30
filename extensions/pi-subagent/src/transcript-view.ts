@@ -94,7 +94,7 @@ export function summarizeToolArguments(name: string, argsJson: string): string {
 	if ((name === "read" || name === "write" || name === "edit") && filePath) return flatten(filePath, MAX_ARG_SUMMARY);
 	const pattern = asString(parsed.pattern) ?? asString(parsed.query);
 	if ((name === "grep" || name === "rg") && pattern) return flatten(pattern, MAX_ARG_SUMMARY);
-	if (name === "agent_start") {
+	if (name === "agent_spawn") {
 		const tasks = parsed.tasks;
 		if (Array.isArray(tasks)) {
 			if (tasks.length === 1 && isObject(tasks[0])) {

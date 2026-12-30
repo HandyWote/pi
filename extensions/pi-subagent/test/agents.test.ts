@@ -8,7 +8,8 @@ import { resolveBuiltInAgentTools } from "../src/built-in-agents.ts";
 const tempRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
-	for (const dir of tempRoots.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const dir of tempRoots.splice(0))
+		fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("discoverAgents", () => {
@@ -117,10 +118,10 @@ describe("discoverAgents", () => {
 		const explore = agents.find((agent) => agent.name === "explore")!;
 
 		expect(worker.source).toBe("user");
-		expect(resolveBuiltInAgentTools(worker, ["read", "write", "agent_start"])).toMatchObject({
+		expect(resolveBuiltInAgentTools(worker, ["read", "write", "agent_spawn"])).toMatchObject({
 			tools: ["read"],
 		});
-		expect(resolveBuiltInAgentTools(explore, ["write", "grep", "read", "agent_start", "find"])).toMatchObject({
+		expect(resolveBuiltInAgentTools(explore, ["write", "grep", "read", "agent_spawn", "find"])).toMatchObject({
 			tools: ["grep", "read", "find"],
 		});
 		expect(
@@ -128,8 +129,9 @@ describe("discoverAgents", () => {
 				"read",
 				"write",
 				"todo_update",
-				"agent_start",
+				"agent_spawn",
 				"agent_note",
+				"agent_concurrency",
 			]).tools,
 		).toEqual(["read", "write", "todo_update", "agent_note"]);
 	});

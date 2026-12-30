@@ -10,6 +10,7 @@ import { createPiSubagent } from "../src/index.ts";
 import { AgentManager } from "../src/manager.ts";
 import type { AgentToolDetails } from "../src/render.ts";
 import {
+	appendLine,
 	appendNoteLine,
 	latestAgentLines,
 	NOTE_CUSTOM_TYPE,
@@ -26,7 +27,8 @@ const extraRoots: string[] = [];
 afterEach(() => {
 	delete process.env.PI_CODING_AGENT_DIR;
 	for (const harness of harnesses.splice(0)) harness.cleanup();
-	for (const root of extraRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of extraRoots.splice(0))
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 async function waitForTerminal(manager: AgentManager, agentId: string): Promise<void> {
@@ -107,14 +109,16 @@ describe("pi-subagent extension", () => {
 		await harness.session.bindExtensions({ uiContext: ui, mode: "tui" });
 
 		const toolNames = harness.session.getAllTools().map((tool) => tool.name);
-		expect(toolNames).toEqual(expect.arrayContaining(["agent_start", "agent_note", "agent_stop", "agent_resume"]));
+		expect(toolNames).toEqual(
+			expect.arrayContaining(["agent_spawn", "agent_note", "agent_concurrency", "agent_stop"]),
+		);
 		expect(toolNames).not.toContain("agent_list");
 		expect(toolNames).not.toContain("agent_output");
 		expect(harness.session.extensionRunner.getRegisteredCommands().map((command) => command.name)).toContain(
 			"agents",
 		);
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		if (!startTool) throw new Error("agent_start was not active");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
+		if (!startTool) throw new Error("agent_spawn was not active");
 		const unknown = await startTool.execute("unknown", {
 			agent: "missing",
 			task: "denied",
@@ -146,6 +150,7 @@ describe("pi-subagent extension", () => {
 		const details = launched.details as AgentToolDetails;
 		const record = details.records[0]!;
 		const agentId = record.agentId;
+		const firstRunId = record.runId;
 		commandAgentId = agentId;
 		const pointer = getMessageText(launched);
 		expect(pointer).toContain(`Agent ${agentId}: queued`);
@@ -209,8 +214,6 @@ describe("pi-subagent extension", () => {
 		);
 		expect(getAssistantTexts(harness)).toContain("notification handled");
 		expect(managers[0]!.get(agentId)).toMatchObject({ status: "completed" });
-		const resumeTool = harness.session.state.tools.find((tool) => tool.name === "agent_resume");
-		if (!resumeTool) throw new Error("Agent resume tool was not active");
 		harness.session.extensionRunner.setUIContext(ui, "print");
 		await harness.session.prompt("/agents");
 		expect(select.mock.calls[0]?.[1]).toEqual(
@@ -219,9 +222,6 @@ describe("pi-subagent extension", () => {
 		expect(notify.mock.calls.some((call) => String(call[0]).includes(`ID: ${agentId}`))).toBe(true);
 
 		harness.settingsManager.setProjectTrusted(false);
-		const revoked = await resumeTool.execute("revoked", { agentId, prompt: "must not run", mode: "background" });
-		expect(revoked.content[0]).toMatchObject({ text: expect.stringContaining("not trusted") });
-		expect(managers[0]!.get(agentId)?.status).toBe("completed");
 		await harness.session.prompt("/agents");
 		expect(select.mock.calls.at(-1)?.[1]).toEqual(
 			expect.arrayContaining([
@@ -233,10 +233,20 @@ describe("pi-subagent extension", () => {
 		harness.settingsManager.setProjectTrusted(true);
 		harness.session.extensionRunner.setUIContext(undefined, "print");
 		harness.appendResponses([fauxAssistantMessage("resume notification handled")]);
-		const resumed = await resumeTool.execute("headless", { agentId, prompt: "continue", mode: "background" });
-		expect(resumed.content[0]).toMatchObject({ text: expect.stringContaining(`Resumed ${agentId}`) });
+		appendNoteLine(sharedFilePath(stateRoot, "e2e-parent"), {
+			to: agentId,
+			from: "e2e-parent",
+			text: "continue",
+		});
 		harness.session.extensionRunner.setUIContext(ui, "tui");
-		await waitForTerminal(managers[0]!, agentId);
+		await vi.waitFor(
+			() => {
+				const current = managers[0]!.get(agentId);
+				expect(current?.runId).not.toBe(firstRunId);
+				expect(current?.status).toBe("completed");
+			},
+			{ timeout: 5000, interval: 10 },
+		);
 		for (
 			let attempt = 0;
 			attempt < 200 &&
@@ -294,8 +304,8 @@ describe("pi-subagent extension", () => {
 			mode: "tui",
 		});
 		harness.setResponses([fauxAssistantMessage("reload notification handled")]);
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		if (!startTool) throw new Error("agent_start was not active");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
+		if (!startTool) throw new Error("agent_spawn was not active");
 		const launched = await startTool.execute("reload", {
 			agent: "worker",
 			task: "complete before reload",
@@ -359,8 +369,8 @@ describe("pi-subagent extension", () => {
 		);
 		await harness.session.bindExtensions({});
 		harness.setResponses([fauxAssistantMessage("merged notification handled")]);
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		if (!startTool) throw new Error("agent_start was not active");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
+		if (!startTool) throw new Error("agent_spawn was not active");
 		const launched = await startTool.execute("batch", {
 			tasks: [
 				{ agent: "worker", task: "delay:50 first" },
@@ -442,7 +452,7 @@ describe("pi-subagent extension", () => {
 			"---\nname: worker\ndescription: E2E worker\n---\nWait.\n",
 		);
 		await harness.session.bindExtensions({});
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
 		const stopTool = harness.session.state.tools.find((tool) => tool.name === "agent_stop");
 		if (!startTool || !stopTool) throw new Error("Agent execution tools were not active");
 		const background = await startTool.execute("background", {
@@ -454,7 +464,9 @@ describe("pi-subagent extension", () => {
 		const backgroundId = (background.details as AgentToolDetails).records[0]!.agentId;
 		for (let attempt = 0; attempt < 500 && manager?.get(backgroundId)?.status !== "running"; attempt++)
 			await new Promise((resolve) => setTimeout(resolve, 5));
-		await stopTool.execute("stop", { agentId: backgroundId });
+		const stopped = await stopTool.execute("stop", { agentId: backgroundId });
+		expect(getMessageText(stopped)).toContain(`Agent ${backgroundId}: stopped`);
+		expect(getMessageText(stopped)).toContain(`Shared: ${manager!.sharedFilePath}`);
 		expect(manager?.get(backgroundId)?.status).toBe("stopped");
 
 		const existingAgentIds = new Set(manager?.list().map((record) => record.agentId) ?? []);
@@ -538,8 +550,8 @@ describe("pi-subagent extension", () => {
 			fauxAssistantMessage("first worktree notification handled"),
 			fauxAssistantMessage("second worktree notification handled"),
 		]);
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		if (!startTool) throw new Error("agent_start was not active");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
+		if (!startTool) throw new Error("agent_spawn was not active");
 		const launched = await startTool.execute("batch", {
 			tasks: [
 				{ agent: "worker", task: "delay:80 first", cwd: "packages/worker" },
@@ -565,6 +577,43 @@ describe("pi-subagent extension", () => {
 				path.join(extraRoots[0]!, "worktrees", record.agentId, "packages", "worker"),
 			);
 		}
+	});
+
+	it("applies concurrency lines from the main session and ignores child sessions", async () => {
+		let stateRoot = "";
+		let manager: AgentManager | undefined;
+		const harness = await createHarness({
+			extensionFactories: [
+				{
+					name: "pi-subagent",
+					factory: createPiSubagent({
+						createManager: (options) => {
+							manager = new AgentManager({
+								...options,
+								rootDir: stateRoot,
+								parentSessionId: "e2e-parent",
+								concurrency: 1,
+								invocation: { command: process.execPath, prefixArgs: [fakePiPath] },
+								killGraceMs: 40,
+							});
+							return manager;
+						},
+					}),
+				},
+			],
+		});
+		harnesses.push(harness);
+		stateRoot = path.join(harness.tempDir, "subagent-state");
+		process.env.PI_CODING_AGENT_DIR = path.join(harness.tempDir, "agent-home");
+		await harness.session.bindExtensions({});
+		const filePath = sharedFilePath(stateRoot, "e2e-parent");
+
+		appendLine(filePath, { type: "concurrency", value: 9, from: "agent-child" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(manager?.getConcurrency()).toBe(1);
+
+		appendLine(filePath, { type: "concurrency", value: 2, from: "e2e-parent" });
+		await vi.waitFor(() => expect(manager?.getConcurrency()).toBe(2), { timeout: 5000, interval: 10 });
 	});
 
 	it("injects notes addressed to the main session and ignores other recipients", async () => {
@@ -613,12 +662,13 @@ describe("pi-subagent extension", () => {
 			.filter((message) => message.role === "custom" && message.customType === NOTE_CUSTOM_TYPE)
 			.map((message) => getMessageText(message))
 			.join("\n");
-		expect(injected).not.toContain("private to someone else");
+		expect(injected).toContain("could not be delivered: unknown agent agent-elsewhere");
+		expect(injected).toContain("private to someone else");
 		expect(injected).not.toContain("echo of my own note");
 		expect(getAssistantTexts(harness)).toContain("parent note handled");
 	});
 
-	it("surfaces notes to non-running agents as dead-letter advisories, not as errors or replays", async () => {
+	it("wakes terminal agents from notes, coalesces pending notes, and advises on unknown recipients", async () => {
 		const managers: AgentManager[] = [];
 		let stateRoot = "";
 		const harness = await createHarness({
@@ -651,11 +701,15 @@ describe("pi-subagent extension", () => {
 			projectAgentPath,
 			"---\nname: worker\ndescription: E2E worker\ntools: read\n---\nDo the delegated work.\n",
 		);
-		harness.setResponses([fauxAssistantMessage("completion handled"), fauxAssistantMessage("dead letter handled")]);
+		harness.setResponses([
+			fauxAssistantMessage("completion handled"),
+			fauxAssistantMessage("wake completion handled"),
+			fauxAssistantMessage("unknown advisory handled"),
+		]);
 		await harness.session.bindExtensions({});
 		const filePath = sharedFilePath(stateRoot, "e2e-parent");
-		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_start");
-		if (!startTool) throw new Error("agent_start was not active");
+		const startTool = harness.session.state.tools.find((tool) => tool.name === "agent_spawn");
+		if (!startTool) throw new Error("agent_spawn was not active");
 		const launched = await startTool.execute("launch", {
 			agent: "worker",
 			task: "complete locally delay:600",
@@ -683,27 +737,45 @@ describe("pi-subagent extension", () => {
 			},
 			{ timeout: 5000, interval: 10 },
 		);
+		const firstRunId = managers[0]!.get(agentId)!.runId;
 
-		// Once terminal, the same note from before plus new ones become dead
-		// letters: surfaced to the parent as an advisory, never replayed to the
-		// agent, never an error for the sender.
+		// Notes arriving for a terminal agent wake it in the background; two
+		// notes appended together become one resumed prompt.
 		appendNoteLine(filePath, { to: agentId, from: "agent-ghost", text: "please come back" });
+		appendNoteLine(filePath, { to: agentId, from: "e2e-parent", text: "also check refresh" });
 		await vi.waitFor(
 			() => {
-				expect(noteInjections(harness)).toHaveLength(2);
-				const text = getMessageText(noteInjections(harness)[1]!);
-				expect(text).toContain(`is waiting for completed agent ${agentId}`);
-				expect(text).toContain("please come back");
+				const current = managers[0]!.get(agentId);
+				expect(current?.runId).not.toBe(firstRunId);
+				expect(current?.status).toBe("completed");
 			},
 			{ timeout: 5000, interval: 10 },
 		);
+		await vi.waitFor(
+			() => {
+				expect(noteInjections(harness)).toHaveLength(2);
+				expect(getMessageText(noteInjections(harness)[1]!)).toContain(`Subagent ${agentId} completed`);
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+		const wokeSession = fs.readFileSync(managers[0]!.get(agentId)!.childSessionPath!, "utf8");
+		expect(wokeSession).toContain("please come back");
+		expect(wokeSession).toContain("also check refresh");
 		expect(getAssistantTexts(harness)).toContain("completion handled");
-		expect(getAssistantTexts(harness)).toContain("dead letter handled");
+		expect(getAssistantTexts(harness)).toContain("wake completion handled");
 
-		// Unknown recipients stay ignored; they never reach the parent either.
+		// Unknown recipients fall back to a parent advisory instead of disappearing.
 		appendNoteLine(filePath, { to: "agent-nowhere", from: "agent-ghost", text: "no such agent" });
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(noteInjections(harness)).toHaveLength(2);
+		await vi.waitFor(
+			() => {
+				expect(noteInjections(harness)).toHaveLength(3);
+				const text = getMessageText(noteInjections(harness)[2]!);
+				expect(text).toContain("could not be delivered: unknown agent agent-nowhere");
+				expect(text).toContain("no such agent");
+			},
+			{ timeout: 5000, interval: 10 },
+		);
+		expect(getAssistantTexts(harness)).toContain("unknown advisory handled");
 	});
 
 	it("delivers only live appends to a child; notes from before startup are never replayed", async () => {
@@ -712,9 +784,9 @@ describe("pi-subagent extension", () => {
 		const parentSessionId = "parent-child-notes";
 		const agentId = "agent-child-notes";
 		const filePath = sharedFilePath(rootDir, parentSessionId);
-		// Notes written while this agent was not running stay in the file: replaying
-		// them at startup once raced the launch prompt and crashed resume with
-		// "Agent is already processing". The parent gets them as dead letters.
+		// Notes written while this agent was not running stay in the file and are
+		// never replayed to the child; replaying at startup once raced the launch
+		// prompt and crashed resume with "Agent is already processing".
 		appendNoteLine(filePath, { to: agentId, from: parentSessionId, text: "written while offline" });
 		appendNoteLine(filePath, { to: "agent-other", from: parentSessionId, text: "not for this agent" });
 		appendNoteLine(filePath, { to: agentId, from: agentId, text: "echo from self" });

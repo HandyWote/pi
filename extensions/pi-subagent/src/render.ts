@@ -14,7 +14,7 @@ const MAX_ERROR_HINT = 120;
 const SESSION_PATH_REFRESH_MS = 500;
 
 export interface AgentToolDetails {
-	operation: "start" | "stop" | "resume" | "note";
+	operation: "start" | "stop" | "resume" | "note" | "concurrency";
 	records: AgentRecord[];
 	error?: string;
 }

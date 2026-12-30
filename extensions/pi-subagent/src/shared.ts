@@ -31,8 +31,10 @@ export const SHARED_HELP_TEXT = [
 	"The session line records the main session's own transcript path.",
 	'To send a message, append one line: {"type":"note","seq":N,"to":"...","from":"...","text":"...","timestamp":"..."}',
 	"with seq = the largest note seq in this file + 1, to = the recipient's agentId, this file's parent session id, or \"all\".",
-	"Notes are delivered live-only: a running agent receives the note during its current turn; notes to agents that are not running are never replayed at startup - the main session is told instead.",
-	"Missed notes stay in this file, so any agent can read them directly.",
+	"A running agent receives the note during its current turn; a queued agent receives it in its pending prompt; a note to a terminal agent with a durable child session wakes it in the background and uses the note as its new prompt.",
+	"Notes are never replayed at child startup. Missed notes stay in this file, so any agent can read them directly; if delivery fails, the main session is told.",
+	'To change the maximum concurrent subagents for this session, the main session can use the agent_concurrency tool, or append: {"type":"concurrency","value":N,"from":"<parentSessionId>"} with N a positive integer.',
+	"Child sessions must not append concurrency lines; only lines from the main session are applied.",
 ].join(" ");
 
 export interface HelpLine {
@@ -105,7 +107,13 @@ export interface NoteLine {
 	timestamp: string;
 }
 
-export type SharedLine = HelpLine | SessionLine | AgentLine | NoteLine;
+export interface ConcurrencyLine {
+	type: "concurrency";
+	value: number;
+	from: string;
+}
+
+export type SharedLine = HelpLine | SessionLine | AgentLine | NoteLine | ConcurrencyLine;
 
 /** Caller-supplied half of a note: `seq` and `timestamp` are assigned on append. */
 export interface NoteDraft {
@@ -259,9 +267,9 @@ export class SharedStore {
 
 	/**
 	 * Remember the session identity for the preamble. The file itself is
-	 * created lazily on the first agent line: subagent sessions load this
-	 * extension too, and eagerly creating a shared file for every one of them
-	 * would seed `shared/` with two-line stubs that only the 7-day sweep
+	 * created lazily on the first agent or concurrency line: subagent sessions
+	 * load this extension too, and eagerly creating a shared file for every one
+	 * of them would seed `shared/` with two-line stubs that only the 7-day sweep
 	 * would collect.
 	 */
 	initialize(identity?: ParentProcessIdentity): void {
@@ -279,6 +287,12 @@ export class SharedStore {
 			parentProcess: this.identity,
 		});
 		this.preamblePending = false;
+	}
+
+	/** Persist a main-session concurrency line, creating the preamble on first write. */
+	appendConcurrency(value: number, from: string): void {
+		this.ensurePreamble();
+		appendLine(this.filePath, { type: "concurrency", value, from });
 	}
 
 	/** Restore current records from the file: latest agent line per agentId. */
@@ -455,6 +469,13 @@ function parseAgentLine(value: Record<string, unknown>): AgentLine | null {
 	};
 }
 
+function parseConcurrencyLine(value: Record<string, unknown>): ConcurrencyLine | null {
+	const { value: limit, from } = value;
+	if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) return null;
+	if (typeof from !== "string" || !from.trim()) return null;
+	return { type: "concurrency", value: limit, from };
+}
+
 function parseNoteLine(value: Record<string, unknown>): NoteLine | null {
 	const { seq, to, from, text, timestamp } = value;
 	if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) return null;
@@ -484,6 +505,8 @@ export function parseSharedLine(line: string): SharedLine | null {
 			return parseAgentLine(parsed);
 		case "note":
 			return parseNoteLine(parsed);
+		case "concurrency":
+			return parseConcurrencyLine(parsed);
 		default:
 			return null;
 	}
@@ -514,6 +537,15 @@ export function latestAgentLines(lines: readonly SharedLine[]): Map<string, Agen
 	const latest = new Map<string, AgentLine>();
 	for (const line of lines) {
 		if (line.type === "agent") latest.set(line.agentId, line);
+	}
+	return latest;
+}
+
+/** Latest concurrency line appended by the given parent session, if any. */
+export function latestConcurrency(lines: readonly SharedLine[], parentSessionId: string): ConcurrencyLine | undefined {
+	let latest: ConcurrencyLine | undefined;
+	for (const line of lines) {
+		if (line.type === "concurrency" && line.from === parentSessionId) latest = line;
 	}
 	return latest;
 }

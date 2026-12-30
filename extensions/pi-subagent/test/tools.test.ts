@@ -85,18 +85,19 @@ function noteToolFor(manager: AgentManager): ToolDefinition {
 afterEach(() => {
 	delete process.env.PI_AGENT_CONTEXT;
 	delete process.env.PI_SUBAGENT_ROOT_DIR;
-	for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+	for (const root of tempRoots.splice(0))
+		fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
 describe("agent tools", () => {
 	it("exposes concrete delegation guidance in the system prompt", () => {
 		const definitions = registeredTools(() => undefined);
 
-		const start = definitions.find((definition) => definition.name === "agent_start");
+		const start = definitions.find((definition) => definition.name === "agent_spawn");
 		expect(start?.promptSnippet).toContain("Delegate independent");
 		expect(start?.promptGuidelines).toEqual(
 			expect.arrayContaining([
-				expect.stringContaining("one agent_start batch"),
+				expect.stringContaining("one agent_spawn batch"),
 				expect.stringContaining("built-in worker"),
 				expect.stringContaining("Process completion does not imply Todo completion"),
 			]),
@@ -108,7 +109,70 @@ describe("agent tools", () => {
 	it("retires agent_list and agent_output and registers the note tool", () => {
 		const names = registeredTools(() => undefined).map((definition) => definition.name);
 
-		expect(names).toEqual(["agent_start", "agent_note", "agent_stop", "agent_resume"]);
+		expect(names).toEqual(["agent_spawn", "agent_note", "agent_concurrency", "agent_stop"]);
+	});
+
+	it("does not register agent_concurrency in child sessions", () => {
+		process.env.PI_AGENT_CONTEXT = JSON.stringify({
+			version: 2,
+			agentId: "agent-child",
+			runId: "run-child",
+			parentSessionId: "parent-1",
+			metadata: {},
+		});
+
+		const names = registeredTools(() => undefined).map((definition) => definition.name);
+		expect(names).not.toContain("agent_concurrency");
+		expect(names).not.toContain("agent_resume");
+		expect(names).toEqual(["agent_spawn", "agent_note", "agent_stop"]);
+	});
+
+	it("sets concurrency, persists a concurrency line, and rejects invalid values", async () => {
+		const root = temporaryDirectory();
+		const stateRoot = path.join(root, "state");
+		const manager = createManager({ rootDir: stateRoot, parentSessionId: "parent-1", defaultCwd: root });
+		await manager.initialize();
+		const concurrencyTool = registeredTools(() => manager).find(
+			(definition) => definition.name === "agent_concurrency",
+		);
+		if (!concurrencyTool) throw new Error("agent_concurrency was not registered");
+
+		const result = await toolResult(concurrencyTool, { value: 6 });
+		expect(result.isError).toBe(false);
+		expect(result.content[0]?.text).toBe("Subagent concurrency set to 6 (0 running, 0 queued)");
+		expect(manager.getConcurrency()).toBe(6);
+		const lines = readSharedLines(sharedFilePath(stateRoot, "parent-1"));
+		expect(lines.map((line) => line.type)).toEqual(["help", "session", "concurrency"]);
+		expect(lines.at(-1)).toEqual({ type: "concurrency", value: 6, from: "parent-1" });
+
+		const invalid = await toolResult(concurrencyTool, { value: 0 });
+		expect(invalid.isError).toBe(true);
+		expect(invalid.content[0]?.text).toContain("Invalid subagent concurrency");
+		expect(manager.getConcurrency()).toBe(6);
+		expect(readSharedLines(sharedFilePath(stateRoot, "parent-1"))).toHaveLength(3);
+	});
+
+	it("rejects agent_concurrency when invoked from a child session", async () => {
+		const root = temporaryDirectory();
+		const stateRoot = path.join(root, "state");
+		const manager = createManager({ rootDir: stateRoot, parentSessionId: "parent-1", defaultCwd: root });
+		await manager.initialize();
+		const concurrencyTool = registeredTools(() => manager).find(
+			(definition) => definition.name === "agent_concurrency",
+		);
+		if (!concurrencyTool) throw new Error("agent_concurrency was not registered");
+		process.env.PI_AGENT_CONTEXT = JSON.stringify({
+			version: 2,
+			agentId: "agent-child",
+			runId: "run-child",
+			parentSessionId: "parent-1",
+			metadata: {},
+		});
+
+		const result = await toolResult(concurrencyTool, { value: 5 });
+		expect(result.isError).toBe(true);
+		expect(result.content[0]?.text).toContain("Only the main session");
+		expect(manager.getConcurrency()).toBe(4);
 	});
 
 	it("writes notes with an inferred sender, accepts known agents, and rejects unknown recipients", async () => {

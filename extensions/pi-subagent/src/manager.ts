@@ -8,6 +8,8 @@ import {
 	type AgentLine,
 	appendNoteLine,
 	latestAgentLines,
+	latestConcurrency,
+	type NoteLine,
 	type ParentProcessIdentity,
 	readSharedLines,
 	type SharedLine,
@@ -27,7 +29,6 @@ import {
 } from "./types.ts";
 import { WorktreeService } from "./worktree.ts";
 
-const MAX_CONCURRENCY = 8;
 const SUBAGENT_COMMAND_ENV = "PI_SUBAGENT_COMMAND";
 const SUBAGENT_PREFIX_ARGS_ENV = "PI_SUBAGENT_PREFIX_ARGS";
 /** State root handed to child sessions; the parent injects it at spawn. */
@@ -42,6 +43,14 @@ interface PendingRun {
 	prompt: string;
 	resolve: (record: AgentRecord) => void;
 	removeAbortListener: () => void;
+}
+
+interface PendingWake {
+	notes: { note: NoteLine; onFailure: (message: string) => void }[];
+}
+
+function noteFailure(note: NoteLine, reason: string): string {
+	return `Note ${note.seq} from ${note.from} to ${note.to} could not be delivered: ${reason}. ${note.text}`;
 }
 
 interface ActiveRun {
@@ -135,6 +144,8 @@ export interface AgentManagerOptions {
 	sessionProcessProbe?: (sessionId: string) => Promise<number[]>;
 	/** Returns the currently available `provider/id` model references (global registry). */
 	availableModels?: () => ReadonlySet<string>;
+	/** Project trust check applied before waking a project-local agent from a note. */
+	isProjectTrusted?: () => boolean;
 	onLifecycle?: (event: AgentLifecycleEvent) => void;
 	onTerminal?: (record: AgentRecord, event: AgentLifecycleEvent) => void;
 }
@@ -373,7 +384,7 @@ export class AgentManager {
 	/** Shared file path handed to agents as the one pointer they need. */
 	readonly sharedFilePath: string;
 	private readonly options: AgentManagerOptions;
-	private readonly concurrency: number;
+	private concurrency: number;
 	private readonly invocation: PiInvocation;
 	private readonly killGraceMs: number;
 	private readonly processIdentityProbe: (pid: number) => Promise<string | undefined>;
@@ -382,6 +393,8 @@ export class AgentManager {
 	/** pi session directory children share with the parent. */
 	private readonly sessionDir: string;
 	private readonly queue: PendingRun[] = [];
+	private readonly pendingRuns = new Map<string, PendingRun>();
+	private readonly pendingWakes = new Map<string, PendingWake>();
 	private readonly active = new Map<string, ActiveRun>();
 	private readonly listeners = new Set<(event: AgentLifecycleEvent) => void>();
 	private shuttingDown = false;
@@ -390,7 +403,8 @@ export class AgentManager {
 		this.options = options;
 		this.rootDir = options.rootDir;
 		this.parentSessionId = options.parentSessionId;
-		this.concurrency = Math.max(1, Math.min(options.concurrency ?? 4, MAX_CONCURRENCY));
+		const initialConcurrency = options.concurrency ?? 4;
+		this.concurrency = Number.isSafeInteger(initialConcurrency) && initialConcurrency >= 1 ? initialConcurrency : 4;
 		this.invocation = options.invocation ?? getPiInvocation();
 		this.killGraceMs = options.killGraceMs ?? 5000;
 		this.processIdentityProbe = options.processIdentityProbe ?? defaultProcessIdentityProbe;
@@ -422,6 +436,8 @@ export class AgentManager {
 			parentToken === undefined ? undefined : { pid: process.pid, processStartToken: parentToken },
 		);
 		await this.store.load();
+		const persistedConcurrency = latestConcurrency(readSharedLines(this.sharedFilePath), this.parentSessionId);
+		if (persistedConcurrency) this.concurrency = persistedConcurrency.value;
 		const records = this.store.list();
 		// Interrupted records left by a graceful `shutdown()` (e.g. extension reload)
 		// are kept for `/agents` history and resume; only live leftovers mean the
@@ -449,6 +465,16 @@ export class AgentManager {
 
 	getActiveCount(): number {
 		return this.active.size;
+	}
+
+	getConcurrency(): number {
+		return this.concurrency;
+	}
+
+	setConcurrency(value: number): void {
+		if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid subagent concurrency: ${String(value)}`);
+		this.concurrency = value;
+		this.drain();
 	}
 
 	subscribe(listener: (event: AgentLifecycleEvent) => void): () => void {
@@ -545,6 +571,43 @@ export class AgentManager {
 			throw abortError();
 		}
 		return result;
+	}
+
+	/**
+	 * Route a note addressed to one of this session's agents. A running agent's
+	 * watcher delivers live; a queued agent gets the text merged into its
+	 * pending launch prompt; a terminal agent with a durable child session is
+	 * woken in the background with its pending notes merged into one prompt.
+	 * Unavailable targets report back so the caller can surface an advisory.
+	 */
+	receiveNote(note: NoteLine, onFailure: (message: string) => void): void {
+		if (this.shuttingDown) {
+			onFailure(noteFailure(note, "manager is shutting down"));
+			return;
+		}
+		const record = this.store.get(note.to);
+		if (!record) {
+			onFailure(noteFailure(note, `unknown agent ${note.to}`));
+			return;
+		}
+		if (note.from === record.agentId) return;
+		if (record.status === "running") return;
+		if (record.status === "queued") {
+			const pending = this.pendingRuns.get(record.agentId);
+			if (!pending) {
+				onFailure(noteFailure(note, `agent ${record.agentId} is queued but has no pending launch`));
+				return;
+			}
+			pending.prompt = pending.prompt ? `${pending.prompt}\n\n${note.text}` : note.text;
+			return;
+		}
+		const existing = this.pendingWakes.get(record.agentId);
+		if (existing) {
+			existing.notes.push({ note, onFailure });
+			return;
+		}
+		this.pendingWakes.set(record.agentId, { notes: [{ note, onFailure }] });
+		void this.flushWake(record.agentId);
 	}
 
 	async stop(agentId: string): Promise<AgentRecord> {
@@ -910,6 +973,75 @@ export class AgentManager {
 		}
 	}
 
+	private async flushWake(agentId: string): Promise<void> {
+		const wake = this.pendingWakes.get(agentId);
+		if (!wake) return;
+		const fail = (reason: string) => {
+			if (this.pendingWakes.get(agentId) === wake) this.pendingWakes.delete(agentId);
+			for (const entry of wake.notes) entry.onFailure(noteFailure(entry.note, reason));
+		};
+		if (this.shuttingDown) {
+			fail("manager is shutting down");
+			return;
+		}
+		const current = this.store.get(agentId);
+		if (!current) {
+			fail(`unknown agent ${agentId}`);
+			return;
+		}
+		if (!isTerminalStatus(current.status)) {
+			fail(`agent ${agentId} is ${current.status}, not resumable`);
+			return;
+		}
+		if (current.definition.source === "project" && !this.options.isProjectTrusted?.()) {
+			fail("Project-local agents are disabled because this project is not trusted");
+			return;
+		}
+		if (!current.childSessionPath) {
+			fail(`agent ${agentId} cannot resume because its durable child session is unavailable`);
+			return;
+		}
+		const childSessionPath = await findChildSessionPath(current.childSessionDir, current.childSessionId);
+		if (this.pendingWakes.get(agentId) !== wake) return;
+		if (this.shuttingDown) {
+			fail("manager is shutting down");
+			return;
+		}
+		const latest = this.store.get(agentId);
+		if (!latest || !isTerminalStatus(latest.status) || latest.childSessionPath !== childSessionPath) {
+			fail(`agent ${agentId} cannot resume because its durable child session is unavailable`);
+			return;
+		}
+		const now = new Date().toISOString();
+		let record: AgentRecord;
+		try {
+			record = this.store.update(agentId, (entry) => {
+				if (!isTerminalStatus(entry.status)) throw new Error(`Agent ${agentId} is ${entry.status}, not resumable`);
+				if (entry.childSessionPath !== childSessionPath)
+					throw new Error(`Agent ${agentId} cannot resume because its durable child session changed`);
+				return {
+					...entry,
+					runId: randomUUID(),
+					mode: "background",
+					status: "queued",
+					updatedAt: now,
+					endedAt: undefined,
+					exitCode: undefined,
+					error: undefined,
+					cleanupError: undefined,
+					notified: false,
+					lifecycleEventId: randomUUID(),
+				};
+			});
+		} catch (error: unknown) {
+			fail(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		this.pendingWakes.delete(agentId);
+		this.publish(record);
+		this.schedule(record, wake.notes.map((entry) => entry.note.text).join("\n\n"));
+	}
+
 	private async run(pending: PendingRun): Promise<AgentRecord> {
 		let record = this.store.get(pending.agentId);
 		if (!record) throw new Error(`Unknown agent: ${pending.agentId}`);
@@ -957,6 +1089,7 @@ export class AgentManager {
 		if (record.definition.tools?.length) args.push("--tools", record.definition.tools.join(","));
 		if (record.definition.systemPrompt) args.push("--append-system-prompt", promptPath);
 		args.push(`Task: ${pending.prompt}`);
+		if (this.pendingRuns.get(record.agentId) === pending) this.pendingRuns.delete(record.agentId);
 		const childEnv: NodeJS.ProcessEnv = {
 			...process.env,
 			PI_AGENT_CONTEXT: JSON.stringify({
@@ -1119,6 +1252,7 @@ export class AgentManager {
 				// Terminal state is already durable; notification failures do not change it.
 			}
 		}
+		this.pendingRuns.delete(agentId);
 		this.active.delete(agentId);
 		this.drain();
 		return record;
@@ -1198,7 +1332,9 @@ export class AgentManager {
 			signal.addEventListener("abort", abort, { once: true });
 			removeAbortListener = () => signal.removeEventListener("abort", abort);
 		}
-		this.queue.push({ agentId: record.agentId, prompt, resolve: completionResolve, removeAbortListener });
+		const pending: PendingRun = { agentId: record.agentId, prompt, resolve: completionResolve, removeAbortListener };
+		this.pendingRuns.set(record.agentId, pending);
+		this.queue.push(pending);
 		if (signal?.aborted) abort();
 		this.drain();
 		return { record, completion, detachAbort: removeAbortListener };
